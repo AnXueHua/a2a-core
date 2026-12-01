@@ -1,0 +1,14 @@
+# Runtime & local config (never commit)
+.a2a-data/
+.a2a-cache/
+a2a.config.json
+token.txt
+a2a-port.txt
+*.db
+*.db-wal
+*.db-shm
+
+# Dependencies & OS
+node_modules/
+.DS_Store
+Thumbs.db

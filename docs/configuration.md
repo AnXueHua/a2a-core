@@ -1,0 +1,40 @@
+# Configuration
+
+`a2a-core` runs with zero config files out of the box. To customize behavior, copy `a2a.config.example.json` to `a2a.config.json` (gitignored) or set environment variables.
+
+## Config Resolution Order
+
+1. Explicit overrides passed to `loadConfig(overrides)`
+2. Environment variables (`A2A_*`)
+3. `a2a.config.json` (or `A2A_CONFIG_FILE`)
+4. Built-in defaults in `src/config.mjs`
+
+---
+
+## Options Reference
+
+| Key | Env Var | Default | Description |
+|---|---|---|---|
+| `dataDir` | `A2A_DATA_DIR` | `./.a2a-data` | Directory for SQLite ledger, port file, and bearer token. |
+| `dbPath` | `A2A_DB_PATH` | `<dataDir>/a2a-core.db` | SQLite database path. |
+| `portFile` | `A2A_PORT_FILE` | `<dataDir>/a2a-port.txt` | Loopback port published by `src/daemon.mjs`. |
+| `tokenFile` | `A2A_TOKEN_FILE` | `<dataDir>/token.txt` | Auto-generated 64-hex bearer token (owner-restricted ACL on Windows). |
+| `codexHome` | `A2A_CODEX_HOME` | `~/.codex` | `CODEX_HOME` passed to `codex app-server`. Defaults to shared `~/.codex` so B-side threads appear in Codex Desktop; set to a dedicated folder (logged in independently) for strict isolation. |
+| `answererTimeoutMs` | `A2A_ANSWERER_TIMEOUT_MS` | `900000` | Max wait for `INPUT_REQUIRED` before failing closed (`decline` for approvals; explicit unresolved error note for clarifications). |
+| `maxActiveWriters` | `A2A_MAX_ACTIVE_WRITERS` | `1` | Global concurrent active writer cap. |
+| `requireSessionConfig` | — | `true` | Require `a2a_session(configure)` (or explicit `model` + `effort`) before `a2a_task_send`. |
+
+### `codex` Driver Settings (`a2a.config.json` → `"codex": { ... }`)
+
+| Key | Default | Description |
+|---|---|---|
+| `bin` | `""` | Optional explicit path to `codex` / `codex.exe`. When empty, resolved via `CODEX_CLI_PATH` or newest `%LOCALAPPDATA%\OpenAI\Codex\bin\*\codex.exe`. |
+| `sandbox` | `"workspace-write"` | Default sandbox (`"workspace-write"` or `"read-only"`). |
+| `approvalPolicy` | `"on-request"` | `"on-request"`, `"untrusted"`, or `"never"`. |
+| `approvalsReviewer` | `"user"` | Routes escalated approvals back through `a2a-core`. |
+| `defaultModel` | `"gpt-6.2-sol"` | Fallback model when unspecified. |
+| `defaultEffort` | `"low"` | Fallback reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`, `ultra`). |
+| `disabledMcpServers` | `[]` | Names of MCP servers in `~/.codex/config.toml` to disable in worker turns (`-c mcp_servers.<name>.enabled=false`). |
+| `disableHooks` | `true` | Passes `--disable hooks` to isolate worker turns from user shell hooks. |
+| `enableDefaultRequestUserInput` | `true` | Passes `--enable default_mode_request_user_input`. |
+| `unsubscribeOnIdle` | `true` | Calls `thread/unsubscribe` after turns so B-side threads stay unlocked. |

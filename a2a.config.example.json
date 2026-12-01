@@ -1,0 +1,18 @@
+{
+  "codexHome": "~/.codex",
+  "answererTimeoutMs": 900000,
+  "maxActiveWriters": 1,
+  "requireSessionConfig": true,
+  "codex": {
+    "bin": "",
+    "sandbox": "workspace-write",
+    "approvalPolicy": "on-request",
+    "approvalsReviewer": "user",
+    "defaultModel": "gpt-6.2-sol",
+    "defaultEffort": "low",
+    "disabledMcpServers": [],
+    "disableHooks": true,
+    "enableDefaultRequestUserInput": true,
+    "unsubscribeOnIdle": true
+  }
+}

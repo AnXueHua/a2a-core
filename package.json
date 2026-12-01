@@ -1,0 +1,16 @@
+{
+  "name": "a2a-core",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Decoupled harness-agnostic A2A core with pluggable Leader Adapters and Worker Drivers (v1: Antigravity <-> Codex).",
+  "scripts": {
+    "daemon": "node src/daemon.mjs",
+    "mcp": "node src/adapter-mcp.mjs",
+    "test": "node --test test/core.test.mjs",
+    "e2e:codex": "node test/codex-e2e.mjs"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  }
+}

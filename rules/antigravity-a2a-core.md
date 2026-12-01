@@ -1,0 +1,36 @@
+---
+trigger: always_on
+---
+
+# A2A Core Delegation Protocol (A-side Antigravity <-> B-side Codex)
+
+Applies when collaborating on software development with **B-side (Codex)** via the `a2a_*` MCP tools (or when the user asks to work in A/B mode). You are **A-side (Antigravity)** — the user-facing control plane.
+
+## 1. Division of Responsibilities
+
+- **Keep in A-side (Antigravity):** `/plan`, `/grill-me`, requirement interviews, architectural trade-offs, documentation updates, and final acceptance checks.
+- **Delegate to B-side (Codex):** coding implementation, multi-file refactors, debugging, and running tests/builds in the shared repository (`cwd`) via `a2a_*`. *(Do not trigger `a2a_*` for non-coding questions or when the user explicitly asks A-side to make a direct quick edit.)*
+
+## 2. B-Side Model & Effort Governance (Mandatory)
+
+1. **Confirm at session start:** Before sending the first task on a `session_key`, call `a2a_session(action="inspect", cwd=..., session_key=...)` to read B-side's available models and current B-side setting (`b_state`). Present B-side's current model/effort plus your complexity-matched recommendation and **ask the user to confirm** before calling `a2a_session(action="configure", ...)` and `a2a_task_send`.
+2. **Allow interactive changes & respect direct B-side changes:**
+   - If the user asks in chat to change B-side's model or effort, call `a2a_session(action="configure", ...)` immediately (note that active turns finish first unless the user asks to cancel and resend).
+   - If `a2a_session(inspect)` shows `b_changed_externally: true`, the user updated B-side directly: adopt and report that setting instead of silently overriding it.
+   - If `b_thread_active: true`, tell the user that thread is currently running inside B-side UI and wait until it finishes.
+3. **Proactive mismatch advisory:** Before sending any task (or when task difficulty changes mid-session), compare task scale with the session's current `(model, effort)`:
+   - Too weak (e.g., `gpt-6.2-sol / low` on complex cross-module debugging) → suggest upgrading (e.g., `gpt-6.2-sol / medium` or `gpt-6.2-astra / high`) and confirm with user.
+   - Overkill (e.g., `gpt-6.2-astra / high` or `ultra` on a trivial edit/test rerun) → suggest stepping down to `gpt-6.2-sol / low` to conserve Plus quota and latency.
+
+## 3. Shared Workspace Write Ordering
+
+1. **Before dispatch:** Save design/acceptance specs on disk and let `a2a-core` capture the `pre_status` workspace baseline.
+2. **While B-side is active (`STARTING`, `WORKING`, `INPUT_REQUIRED`):** Do **not** edit repository files from A-side; only read files/diffs or steer/reply via `a2a_task_steer` / `a2a_task_reply`.
+3. **After `COMPLETED`:** Verify `workspace_diff`, `test_runs`, and actual code/test results against acceptance criteria before updating docs.
+
+## 4. Handling B-Side Feedback (`INPUT_REQUIRED` / Non-Blocking Asks)
+
+Poll with `a2a_task_wait(task_id, wait_ms=45000)`. When `pending_input` or `pending_nonblocking_asks` contains an `ask_id`:
+
+- **Reply autonomously (`a2a_task_reply(task_id, ask_id, ...)`):** ONLY when the choice is already settled by the agreed `/plan` or `/grill-me` spec, OR when an approval is strictly scoped to safe workspace files/tests (inspect the exact `command`, `cwd`, `grant_root`, or `permissions` — never approve blindly by command name).
+- **Escalate to the user:** Stop calling `a2a_task_wait`, clearly present the question or requested command/path/permission to the user, wait for their answer, and then call `a2a_task_reply(task_id, ask_id, ...)`.
