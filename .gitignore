@@ -7,6 +7,7 @@ a2a-port.txt
 *.db
 *.db-wal
 *.db-shm
+test/
 
 # Dependencies & OS
 node_modules/
