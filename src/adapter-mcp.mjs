@@ -6,6 +6,11 @@ import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
 import { loadConfig } from "./config.mjs";
 
+if (process.env.A2A_WORKER_ROLE) {
+  console.error("A2A Leader MCP is disabled in worker subprocesses.");
+  process.exit(1);
+}
+
 const PROTOCOL = "2025-06-18";
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const DAEMON_PATH = path.join(THIS_DIR, "daemon.mjs");
@@ -127,7 +132,7 @@ const TOOLS = [
     schema: {
       properties: {
         action: { type: "string", enum: ["inspect", "configure"] },
-        driver: { type: "string", description: "Worker driver name (default: codex)." },
+        driver: { type: "string", description: "Worker driver name. Omit to use the configured default." },
         cwd: { type: "string", description: "Absolute project workspace path shared with B-side." },
         session_key: { type: "string", description: "Stable session key for A->B continuity." },
         model: { type: "string", description: "Required when action=configure (e.g. gpt-6.2-sol or gpt-6.2-astra)." },
@@ -143,7 +148,7 @@ const TOOLS = [
     desc: "Send a durable coding/testing task to B-side in the shared workspace cwd. Enforces idempotency_key, per-worktree write mutex, and confirmed session model/effort.",
     schema: {
       properties: {
-        driver: { type: "string", description: "Worker driver name (default: codex)." },
+        driver: { type: "string", description: "Worker driver name. Omit to use the configured default." },
         cwd: { type: "string", description: "Absolute project workspace path." },
         instruction: { type: "string" },
         context: { type: "string" },

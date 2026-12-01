@@ -1,4 +1,8 @@
 {
+  "workerDrivers": [
+    "codex"
+  ],
+  "defaultDriver": "codex",
   "dataDir": "~/.a2a-core",
   "codexHome": "~/.codex",
   "answererTimeoutMs": 900000,
@@ -11,7 +15,11 @@
     "approvalsReviewer": "user",
     "defaultModel": "gpt-6.2-sol",
     "defaultEffort": "low",
-    "disabledMcpServers": ["dsh_a2a", "node_repl", "freecad"],
+    "disabledMcpServers": [
+      "dsh_a2a",
+      "node_repl",
+      "freecad"
+    ],
     "disableHooks": true,
     "enableDefaultRequestUserInput": true,
     "unsubscribeOnIdle": true

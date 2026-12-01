@@ -10,8 +10,7 @@ import { loadConfig, normalizePathKey } from "./config.mjs";
 import { A2AError } from "./core/constants.mjs";
 import { createA2AEngine } from "./core/engine.mjs";
 import { openLedger } from "./core/ledger.mjs";
-import { createCodexAppServerDriver } from "./drivers/codex-app-server.mjs";
-import { assertWorkerDriver } from "./drivers/driver.mjs";
+import { loadWorkerDriver } from "./drivers/registry.mjs";
 
 function protectPrivatePath(filename) {
   if (process.platform !== "win32") {
@@ -110,8 +109,9 @@ export async function startDaemon(overrides = {}) {
     const seen = new Map();
     const mac = (payload) => crypto.createHmac("sha256", token).update(payload).digest("hex");
 
-    const codexDriver = assertWorkerDriver(createCodexAppServerDriver({ config }));
-    engine.registerDriver(codexDriver);
+    for (const name of config.workerDrivers) {
+      engine.registerDriver(await loadWorkerDriver(name, config));
+    }
 
     await engine.reconcileOnBoot();
 

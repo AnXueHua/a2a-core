@@ -13,3 +13,4 @@ test/
 node_modules/
 .DS_Store
 Thumbs.db
+/.a2a-dsh.patch.yml

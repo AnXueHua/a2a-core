@@ -8,7 +8,8 @@
     "daemon": "node src/daemon.mjs",
     "mcp": "node src/adapter-mcp.mjs",
     "test": "node --test test/core.test.mjs",
-    "e2e:codex": "node test/codex-e2e.mjs"
+    "e2e:codex": "node test/codex-e2e.mjs",
+    "setup": "node src/install.mjs"
   },
   "engines": {
     "node": ">=24.0.0"

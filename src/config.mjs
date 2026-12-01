@@ -33,7 +33,21 @@ export function loadConfig(overrides = {}) {
     expandHome(overrides.codexHome || process.env.A2A_CODEX_HOME || fileCfg.codexHome || path.join(os.homedir(), ".codex")),
   );
 
+  const workerDrivers = overrides.workerDrivers ?? fileCfg.workerDrivers ?? ["codex"];
+  if (!Array.isArray(workerDrivers) || !workerDrivers.length ||
+      workerDrivers.some((name) => typeof name !== "string" || !name.trim()) ||
+      new Set(workerDrivers).size !== workerDrivers.length) {
+    throw new Error("workerDrivers must be a nonempty list of unique driver names");
+  }
+  const defaultDriver = overrides.defaultDriver ?? fileCfg.defaultDriver ?? workerDrivers[0];
+  if (!workerDrivers.includes(defaultDriver)) throw new Error("defaultDriver must be enabled in workerDrivers");
+
   return {
+    workerDrivers,
+    defaultDriver,
+    claude: fileCfg.claude ?? {},
+    antigravity: fileCfg.antigravity ?? {},
+    dsh: fileCfg.dsh ?? {},
     repoRoot: REPO_ROOT,
     configPath,
     dataDir,

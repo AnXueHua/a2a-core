@@ -262,7 +262,7 @@ export function createCodexAppServerDriver({ config, logger = console }) {
     }
     args.push("-c", "notify=[]");
     args.push("-c", 'developer_instructions=""');
-    for (const name of new Set(["dsh_a2a", ...(codexCfg.disabledMcpServers || [])])) {
+    for (const name of new Set(["dsh_a2a", "a2a-core", ...(codexCfg.disabledMcpServers || [])])) {
       if (!/^[A-Za-z0-9_-]+$/.test(name)) {
         throw new A2AError("invalid_worker_config", "Disabled MCP server names must be unquoted TOML keys");
       }
@@ -537,6 +537,7 @@ export function createCodexAppServerDriver({ config, logger = console }) {
         env: {
           ...process.env,
           CODEX_HOME: codexCfg.home,
+          A2A_WORKER_ROLE: "codex",
           TEMP: temp,
           TMP: temp,
           TMPDIR: temp,
@@ -636,7 +637,7 @@ export function createCodexAppServerDriver({ config, logger = console }) {
     }
 
     const sources = Array.isArray(res.instructionSources) ? res.instructionSources : [];
-    const disabledServers = new Set(["dsh_a2a", ...(codexCfg.disabledMcpServers || [])].map((name) => name.toLowerCase()));
+    const disabledServers = new Set(["dsh_a2a", "a2a-core", ...(codexCfg.disabledMcpServers || [])].map((name) => name.toLowerCase()));
     const servers = [];
     let cursor = null;
     do {

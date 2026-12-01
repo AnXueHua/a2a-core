@@ -447,6 +447,15 @@ export function createA2AEngine({ config, ledger, logger = console }) {
       }
 
       if (ev.type === "turn.completed") {
+        if (ev.nativeSessionId && ev.nativeSessionId !== task.native_session_id) {
+          const { cwdKey } = validateWorkspaceCwd(task.cwd);
+          const session = task.session_key && ledger.getSession(task.driver, cwdKey, task.session_key);
+          ledger.transaction(() => {
+            ledger.patchTask(taskId, { native_session_id: ev.nativeSessionId });
+            if (session) ledger.upsertSession({ ...session, native_session_id: ev.nativeSessionId, updated_at: Date.now() });
+          });
+          task.native_session_id = ev.nativeSessionId;
+        }
         const lastMessage = ev.lastMessage ?? task.last_message ?? "";
         let parsedOutcome = null;
         if (typeof lastMessage === "string" && lastMessage.trim().startsWith("{")) {
@@ -727,12 +736,13 @@ export function createA2AEngine({ config, ledger, logger = console }) {
           answerer_timeout_ms: config.answererTimeoutMs,
           max_active_writers: config.maxActiveWriters,
         },
+        default_driver: config.defaultDriver || "codex",
         drivers: driverCards,
       };
     },
 
     async sessionInspect(params = {}) {
-      const driverName = String(params.driver || "codex");
+      const driverName = String(params.driver || config.defaultDriver || "codex");
       const driver = getDriver(driverName);
       const { cwd, cwdKey } = validateWorkspaceCwd(params.cwd);
       const sessionKey = String(params.session_key || "").trim();
@@ -767,7 +777,7 @@ export function createA2AEngine({ config, ledger, logger = console }) {
     },
 
     async sessionConfigure(params = {}) {
-      const driverName = String(params.driver || "codex");
+      const driverName = String(params.driver || config.defaultDriver || "codex");
       getDriver(driverName);
       const { cwd, cwdKey, workspaceKey } = validateWorkspaceCwd(params.cwd);
       const sessionKey = String(params.session_key || "").trim();
@@ -815,7 +825,7 @@ export function createA2AEngine({ config, ledger, logger = console }) {
     },
 
     async taskSend(params = {}) {
-      const driverName = String(params.driver || "codex");
+      const driverName = String(params.driver || config.defaultDriver || "codex");
       const driver = getDriver(driverName);
       const instruction = String(params.instruction ?? "").trim();
       const context = String(params.context ?? "");
@@ -876,7 +886,7 @@ export function createA2AEngine({ config, ledger, logger = console }) {
       const resolvedModel = policy.model || sessionRow?.configured_model || "";
       const resolvedEffort = policy.effort || sessionRow?.configured_effort || "";
 
-      if (config.requireSessionConfig && (!resolvedModel || !resolvedEffort || (sessionKey && !sessionRow?.confirmed_by_user && !policy.model))) {
+      if (driverName === "codex" && config.requireSessionConfig && (!resolvedModel || !resolvedEffort || (sessionKey && !sessionRow?.confirmed_by_user && !policy.model))) {
         const bState = typeof driver.inspectBState === "function" ? await driver.inspectBState({ nativeSessionId: sessionRow?.native_session_id || "", cwd }) : null;
         throw new A2AError(
           "session_model_unconfirmed",
@@ -901,8 +911,8 @@ export function createA2AEngine({ config, ledger, logger = console }) {
           workspace_key: workspaceKey,
           instruction,
           context,
-          model: resolvedModel || config.codex.defaultModel,
-          effort: resolvedEffort || config.codex.defaultEffort,
+          model: resolvedModel || (driverName === "codex" ? config.codex.defaultModel : ""),
+          effort: resolvedEffort || (driverName === "codex" ? config.codex.defaultEffort : ""),
           sandbox: policy.sandbox,
           approval_policy: policy.approvalPolicy,
           state: "QUEUED",

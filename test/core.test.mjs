@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { startDaemon } from "../src/daemon.mjs";
 import { loadConfig } from "../src/config.mjs";
+import { installLeader } from "../src/install-leader.mjs";
+import { loadWorkerDriver, WORKER_NAMES } from "../src/drivers/registry.mjs";
 import { createA2AEngine } from "../src/core/engine.mjs";
 import { validateWorkspaceCwd } from "../src/core/policy.mjs";
 import { captureWorkspaceStatus, diffWorkspaceSnapshots } from "../src/core/workspace.mjs";
@@ -749,4 +752,181 @@ test("14. Concurrent reply and steer retries each submit once and cache their ac
     await engine.shutdown();
     cleanup();
   }
+});
+
+const installer = fileURLToPath(new URL("../src/install.mjs", import.meta.url));
+const hosts = ["codex", "antigravity", "claude", "dsh"];
+
+function fixture(t, registerCleanup = true) {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "a2a-installer-test-"));
+  if (registerCleanup) t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const userHome = path.join(root, "isolated home");
+  const workspace = path.join(root, "shared workspace");
+  fs.mkdirSync(userHome);
+  fs.mkdirSync(workspace);
+  return { root, userHome, workspace };
+}
+
+function runSetup({ userHome, workspace }, args) {
+  return spawnSync(process.execPath, [installer, "--workspace", workspace, ...args], {
+    cwd: workspace,
+    encoding: "utf8",
+    timeout: 15_000,
+    windowsHide: true,
+    env: {
+      ...process.env,
+      HOME: userHome,
+      USERPROFILE: userHome,
+      CODEX_HOME: path.join(userHome, ".codex"),
+      A2A_CONFIG_FILE: path.join(userHome, "test.config.json"),
+    },
+  });
+}
+
+test("setup accepts every leader and worker independently without writing in plan mode", async (t) => {
+  const context = fixture(t);
+  for (const leader of hosts) {
+    for (const worker of hosts) {
+      await t.test(leader + " → " + worker, () => {
+        const result = runSetup(context, ["--a", leader, "--b", worker]);
+        assert.equal(result.error, undefined);
+        assert.equal(result.status, 0, result.stderr);
+        const plan = JSON.parse(result.stdout);
+        assert.equal(plan.profile, leader + "-" + worker);
+        assert.equal(plan.worker, worker);
+        assert.equal(plan.applyRequested, false);
+        assert.equal(path.basename(plan.configPath), "a2a.config.json");
+        assert.equal(path.relative(context.userHome, plan.configPath).split(path.sep)[0], ".a2a-core");
+        assert.ok(plan.leader && typeof plan.leader === "object");
+      });
+    }
+  }
+  assert.deepEqual(fs.readdirSync(context.userHome), []);
+  assert.deepEqual(fs.readdirSync(context.workspace), []);
+});
+
+test("setup rejects invalid host, worker, and traversal profile without writing", (t) => {
+  const context = fixture(t);
+  for (const args of [
+    ["--a", "unknown", "--b", "codex"],
+    ["--a", "codex", "--b", "unknown"],
+    ["--a", "codex", "--b", "dsh", "--profile", "../outside"],
+  ]) {
+    const result = runSetup(context, args);
+    assert.equal(result.error, undefined);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /npm run setup|invalid profile/i);
+  }
+  assert.deepEqual(fs.readdirSync(context.userHome), []);
+  assert.deepEqual(fs.readdirSync(context.workspace), []);
+});
+
+test("built-in workers load independently and selection validates the configured default", async () => {
+  assert.deepEqual(WORKER_NAMES, hosts);
+  assert.equal(loadConfig({ workerDrivers: ["codex"] }).defaultDriver, "codex");
+  const config = loadConfig({ workerDrivers: ["dsh", "claude"], defaultDriver: "claude" });
+  assert.equal(config.defaultDriver, "claude");
+  assert.throws(() => loadConfig({ workerDrivers: ["dsh"], defaultDriver: "codex" }), /defaultDriver/);
+  assert.throws(() => loadConfig({ workerDrivers: ["dsh", "dsh"] }), /workerDrivers/);
+  await assert.rejects(loadWorkerDriver("constructor", config), /unknown/i);
+  for (const host of hosts) {
+    const driver = await loadWorkerDriver(host, config);
+    try {
+      assert.equal(driver.name, host);
+    } finally {
+      await driver.shutdown?.();
+    }
+  }
+});
+
+
+test("the core routes an omitted driver to the configured worker without Codex defaults", async (t) => {
+  const { root, workspace } = fixture(t, false);
+  const config = loadConfig({ workerDrivers: ["antigravity"], requireSessionConfig: true });
+  const ledger = openLedger(path.join(workspace, "test.sqlite"));
+  const engine = createA2AEngine({ config, ledger });
+  t.after(async () => {
+    await engine.shutdown();
+    ledger.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const worker = createFakeDriver("antigravity", {
+    async onTurn({ emit }) {
+      await emit({
+        type: "turn.completed",
+        status: "completed",
+        nativeSessionId: "native-worker-conversation",
+        lastMessage: JSON.stringify({ outcome: "done", summary: "ok", questions: [], test_runs: [] }),
+      });
+    },
+  });
+  engine.registerDriver(worker);
+  const card = await engine.card();
+  assert.equal(card.default_driver, "antigravity");
+  assert.deepEqual(Object.keys(card.drivers), ["antigravity"]);
+
+  const submit = (key) => engine.taskSend({
+    cwd: workspace,
+    session_key: "default-worker",
+    instruction: "test the default worker",
+    idempotency_key: key,
+  });
+  const first = await submit("try-default-first");
+  const done = await engine.taskWait({ task_id: first.task_id, wait_ms: 5_000 });
+  assert.equal(done.state, "COMPLETED");
+  assert.equal(done.driver, "antigravity");
+  assert.equal(done.native_session_id, "native-worker-conversation");
+  assert.equal(worker.calls.startTurn[0].options.model, "");
+  assert.equal(worker.calls.startTurn[0].options.effort, "");
+  const second = await submit("try-default-second");
+  assert.equal((await engine.taskWait({ task_id: second.task_id, wait_ms: 5_000 })).state, "COMPLETED");
+  assert.equal(worker.calls.startTurn[1].nativeSessionId, "native-worker-conversation");
+});
+
+
+test("workspace leader installs merge MCP entries and repeat safely", async (t) => {
+  const { workspace, userHome } = fixture(t);
+  const requests = {
+    antigravity: path.join(workspace, ".agents", "mcp_config.json"),
+    claude: path.join(workspace, ".mcp.json"),
+  };
+  const adapterPath = path.join(workspace, "adapter.mjs");
+  const configPath = path.join(userHome, "profile.json");
+  for (const [leader, destination] of Object.entries(requests)) {
+    fs.mkdirSync(path.dirname(destination), { recursive: true });
+    const unrelated = { command: "test-only", args: ["unchanged"] };
+    fs.writeFileSync(destination, JSON.stringify({ mcpServers: { existing: unrelated } }));
+    const request = { leader, workspace, adapterPath, configPath, apply: true };
+    const installed = await installLeader(request);
+    assert.equal(installed.applied, true);
+    const after = JSON.parse(fs.readFileSync(destination, "utf8"));
+    assert.deepEqual(after.mcpServers.existing, unrelated);
+    assert.equal(after.mcpServers["a2a-core"].env.A2A_CONFIG_FILE, configPath);
+    assert.equal((await installLeader(request)).changed, false);
+    const otherProfile = path.join(userHome, "other-profile.json");
+    assert.equal((await installLeader({ ...request, configPath: otherProfile })).changed, true);
+    const switched = JSON.parse(fs.readFileSync(destination, "utf8"));
+    assert.deepEqual(switched.mcpServers.existing, unrelated);
+    assert.equal(switched.mcpServers["a2a-core"].env.A2A_CONFIG_FILE, otherProfile);
+  }
+});
+
+
+test("DSH leader emits a reusable overlay bound to the selected profile", async (t) => {
+  const { workspace, userHome } = fixture(t);
+  const configPath = path.join(userHome, "profile.json");
+  const request = {
+    leader: "dsh",
+    workspace,
+    adapterPath: path.join(workspace, "adapter.mjs"),
+    configPath,
+    apply: true,
+  };
+  const installed = await installLeader(request);
+  assert.equal(installed.applied, true);
+  assert.ok(installed.command.includes(installed.destination));
+  const overlay = JSON.parse(fs.readFileSync(installed.destination, "utf8"));
+  assert.equal(overlay[0].insert[0].config.env.A2A_CONFIG_FILE, configPath);
+  assert.equal((await installLeader(request)).changed, false);
 });
