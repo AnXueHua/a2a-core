@@ -1,4 +1,5 @@
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { createInterface } from "node:readline";
@@ -28,27 +29,35 @@ function readToken() {
   }
 }
 
-async function isDaemonHealthy(port) {
-  if (!port) return false;
+async function readHealthyEndpoint() {
+  const port = readPort();
+  const token = readToken();
+  if (!Number.isInteger(port) || port < 1 || port > 65535 || !/^[0-9a-f]{64}$/.test(token)) return null;
+  const challenge = crypto.randomBytes(32).toString("hex");
   try {
-    const res = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1500) });
-    if (!res.ok) return false;
+    const res = await fetch(`http://127.0.0.1:${port}/health?challenge=${challenge}`, {
+      redirect: "error", signal: AbortSignal.timeout(1500),
+    });
+    if (!res.ok) return null;
     const json = await res.json();
-    return Boolean(json?.ok);
+    if (!json?.ok || typeof json.instance !== "string" || !/^[0-9a-f]{64}$/.test(json.proof ?? "")) return null;
+    const expected = crypto.createHmac("sha256", token).update("health:" + json.instance + ":" + challenge).digest();
+    if (!crypto.timingSafeEqual(expected, Buffer.from(json.proof, "hex"))) return null;
+    return { port, token, instance: json.instance };
   } catch {
-    return false;
+    return null;
   }
 }
 
 let bootPromise = null;
 async function ensureDaemonRunning() {
-  const port = readPort();
-  if (await isDaemonHealthy(port)) return { port, token: readToken() };
+  const current = await readHealthyEndpoint();
+  if (current) return current;
   if (bootPromise) return bootPromise;
 
   bootPromise = (async () => {
-    const again = readPort();
-    if (await isDaemonHealthy(again)) return { port: again, token: readToken() };
+    const again = await readHealthyEndpoint();
+    if (again) return again;
 
     const child = spawn(process.execPath, [DAEMON_PATH], {
       detached: true,
@@ -56,12 +65,13 @@ async function ensureDaemonRunning() {
       windowsHide: true,
       env: process.env,
     });
+    child.on("error", () => {});
     child.unref();
 
     const deadline = Date.now() + 10_000;
     while (Date.now() < deadline) {
-      const p = readPort();
-      if (await isDaemonHealthy(p)) return { port: p, token: readToken() };
+      const endpoint = await readHealthyEndpoint();
+      if (endpoint) return endpoint;
       await sleep(150);
     }
     throw new Error("a2a-core daemon failed to start within 10s");
@@ -75,14 +85,24 @@ async function ensureDaemonRunning() {
 }
 
 async function rpc(method, params) {
-  const { port, token } = await ensureDaemonRunning();
+  const { port, token, instance } = await ensureDaemonRunning();
+  const timestamp = Date.now();
+  const nonce = crypto.randomBytes(32).toString("hex");
+  const requestBody = JSON.stringify({ jsonrpc: "2.0", id: timestamp, method, params: params ?? {} });
+  const signature = crypto.createHmac("sha256", token)
+    .update("rpc:" + instance + ":" + timestamp + ":" + nonce + ":")
+    .update(requestBody)
+    .digest("hex");
   const res = await fetch(`http://127.0.0.1:${port}/rpc`, {
     method: "POST",
     headers: {
       "content-type": "application/json",
-      authorization: `Bearer ${token}`,
+      "x-a2a-signature": signature,
+      "x-a2a-timestamp": String(timestamp),
+      "x-a2a-nonce": nonce,
     },
-    body: JSON.stringify({ jsonrpc: "2.0", id: Date.now(), method, params: params ?? {} }),
+    body: requestBody,
+    redirect: "error",
     signal: AbortSignal.timeout(60_000),
   });
   const body = await res.json().catch(() => ({}));
@@ -129,6 +149,11 @@ const TOOLS = [
         context: { type: "string" },
         idempotency_key: { type: "string", minLength: 8, maxLength: 128 },
         session_key: { type: "string" },
+        options: {
+          type: "object",
+          additionalProperties: false,
+          properties: { model: { type: "string" }, effort: { type: "string" } },
+        },
         model: { type: "string" },
         effort: { type: "string" },
         sandbox: { type: "string", enum: ["workspace-write", "read-only"] },

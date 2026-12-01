@@ -33,4 +33,6 @@ Applies when collaborating on software development with **B-side (Codex)** via t
 Poll with `a2a_task_wait(task_id, wait_ms=45000)`. When `pending_input` or `pending_nonblocking_asks` contains an `ask_id`:
 
 - **Reply autonomously (`a2a_task_reply(task_id, ask_id, ...)`):** ONLY when the choice is already settled by the agreed `/plan` or `/grill-me` spec, OR when an approval is strictly scoped to safe workspace files/tests (inspect the exact `command`, `cwd`, `grant_root`, or `permissions` — never approve blindly by command name).
-- **Escalate to the user:** Stop calling `a2a_task_wait`, clearly present the question or requested command/path/permission to the user, wait for their answer, and then call `a2a_task_reply(task_id, ask_id, ...)`.
+- **Escalate to the user:** Stop calling `a2a_task_wait`, clearly present the question (including any options) or requested command/path/permission to the user — translating any English question/prompt text from B-side into the language of the user's conversation (e.g., Chinese, while preserving exact code, identifiers, paths, and commands) — wait for their answer, and then call `a2a_task_reply(task_id, ask_id, ...)`.
+
+- For requests marked `requires_human`, ask the user to handle the decision. Direct users to the originating app for secret entry.

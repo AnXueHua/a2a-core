@@ -1,4 +1,6 @@
 import { spawn } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { createServer } from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -134,6 +136,117 @@ export function createCodexAppServerDriver({ config, logger = console }) {
   const mcpByThread = new Map(); // threadId -> { [name]: status }
   const threadWarnings = new Map(); // threadId -> string[]
   let supportsDynamicTools = true;
+  let confirmedDynamicTools = false;
+  let coordinatorServer;
+  const coordinatorRoutes = new Map();
+
+  function emitCoordinatorAsk(active, base, args = {}) {
+    const q = {
+      id: "ask_coordinator",
+      header: String(args.header || "Codex question"),
+      question: String(args.question || ""),
+      options: Array.isArray(args.options) ? args.options : [],
+      allow_other: args.allow_other !== false,
+    };
+    void active.emit({
+      type: "turn.pending_request",
+      ...base,
+      kind: "ask_coordinator",
+      isBlocking: true,
+      payload: {
+        questions: [q],
+        reply_hint: "Call a2a_task_reply(task_id, ask_id, text=...) to answer and resume this turn.",
+      },
+    });
+  }
+
+  async function handleCoordinatorHttp(req, res) {
+    const route = coordinatorRoutes.get(req.url);
+    if (!route || req.method !== "POST") {
+      res.writeHead(route ? 405 : 404).end();
+      return;
+    }
+    let raw = "";
+    for await (const chunk of req) {
+      raw += chunk;
+      if (raw.length > 64 * 1024) {
+        res.writeHead(413).end();
+        return;
+      }
+    }
+    const m = JSON.parse(raw);
+    const respond = (result) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+      jsonrpc: "2.0", id: m.id, result,
+    }));
+    if (m.id === undefined) {
+      res.writeHead(202).end();
+    } else if (m.method === "initialize") {
+      respond({ protocolVersion: m.params?.protocolVersion || "2025-03-26", serverInfo: { name: "a2a-coordinator", version: "1" }, capabilities: { tools: {} } });
+    } else if (m.method === "ping") {
+      respond({});
+    } else if (m.method === "tools/list") {
+      const { name, description, inputSchema } = ASK_COORDINATOR_TOOL;
+      respond({ tools: [{ name, description, inputSchema }] });
+    } else if (m.method === "tools/call" && m.params?.name === ASK_COORDINATOR_TOOL.name) {
+      const threadId = route.threadId;
+      const active = activeByThread.get(threadId);
+      const args = m.params?.arguments;
+      if (!active || typeof args?.question !== "string" || !args.question.trim()) {
+        respond({ content: [{ type: "text", text: "A blocking question requires an active worker turn and a question." }], isError: true });
+        return;
+      }
+      const id = `mcp-${randomUUID()}`;
+      const gen = connGen;
+      res.once("close", () => {
+        if (!res.writableEnded) void active.emit({ type: "turn.request_resolved", nativeRequestId: id, connGen: gen });
+      });
+      emitCoordinatorAsk(active, {
+        nativeSessionId: threadId, turnId: active.turnId, nativeRequestId: id, connGen: gen,
+        requestRef: {
+          id, connGen: gen,
+          mcpReply(reply) {
+            if (res.destroyed || res.writableEnded) throw new A2AError("ask_stale", "Coordinator MCP request ended");
+            respond({ content: [{ type: "text", text: String(reply.text ?? "") }], isError: reply.success === false });
+          },
+        },
+      }, args);
+    } else {
+      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
+        jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "unsupported coordinator method" },
+      }));
+    }
+  }
+
+  async function coordinatorConfig() {
+    if (!coordinatorServer) {
+      const server = createServer((req, res) => {
+        void handleCoordinatorHttp(req, res).catch(() => {
+          if (!res.headersSent) res.writeHead(400).end();
+          else res.destroy();
+        });
+      });
+      await new Promise((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(0, "127.0.0.1", resolve);
+      });
+      server.unref();
+      coordinatorServer = server;
+    }
+    const routePath = `/${randomUUID()}`;
+    const route = { threadId: "" };
+    coordinatorRoutes.set(routePath, route);
+    return {
+      routePath,
+      route,
+      config: {
+        "mcp_servers.a2a_coordinator": {
+          url: `http://127.0.0.1:${coordinatorServer.address().port}${routePath}`,
+          tool_timeout_sec: Math.ceil(config.answererTimeoutMs / 1000) + 15,
+          required: true,
+        },
+      },
+    };
+  }
 
   function buildArgs() {
     const args = ["app-server", "--stdio"];
@@ -143,10 +256,18 @@ export function createCodexAppServerDriver({ config, logger = console }) {
     if (codexCfg.disableHooks) {
       args.push("--disable", "hooks");
     }
+    if (process.platform === "win32") {
+      const windowsSandbox = codexCfg.windowsSandbox || "unelevated";
+      args.push("-c", `windows.sandbox=${JSON.stringify(windowsSandbox)}`);
+    }
     args.push("-c", "notify=[]");
     args.push("-c", 'developer_instructions=""');
-    for (const name of codexCfg.disabledMcpServers || []) {
-      args.push("-c", `mcp_servers.${name}.enabled=false`);
+    for (const name of new Set(["dsh_a2a", ...(codexCfg.disabledMcpServers || [])])) {
+      if (!/^[A-Za-z0-9_-]+$/.test(name)) {
+        throw new A2AError("invalid_worker_config", "Disabled MCP server names must be unquoted TOML keys");
+      }
+      const disabled = `{enabled=false,command=${JSON.stringify(process.execPath)},args=["--version"]}`;
+      args.push("-c", `mcp_servers.${name}=${disabled}`);
     }
     return args;
   }
@@ -203,6 +324,8 @@ export function createCodexAppServerDriver({ config, logger = console }) {
 
     const active = threadId ? activeByThread.get(threadId) : null;
     if (!active) return;
+    const eventTurnId = params?.turnId || params?.turn?.id;
+    if (eventTurnId && active.turnId && eventTurnId !== active.turnId) return;
 
     if (method === "turn/started") {
       active.turnId = params?.turn?.id || active.turnId;
@@ -229,9 +352,22 @@ export function createCodexAppServerDriver({ config, logger = console }) {
       void active.emit({ type: "turn.progress", deltaText: d });
       return;
     }
+    if (method === "item/started" && params?.item?.type === "mcpToolCall") {
+      active.mcpItems.add(params.item.id);
+      return;
+    }
     if (method === "item/completed") {
-      if (params?.item?.type === "agentMessage" && typeof params.item.text === "string") {
-        active.lastAgentMessage = params.item.text;
+      const item = params?.item;
+      if (item?.type === "agentMessage" && typeof item.text === "string") {
+        if (item.phase === "final_answer") active.finalAgentMessage = item.text;
+        active.lastAgentMessage = item.text;
+      } else if (item?.type === "commandExecution") {
+        active.commandRuns.set(item.id, {
+          command: item.command,
+          cwd: item.cwd,
+          exit_code: item.exitCode ?? null,
+          status: item.status,
+        });
       }
       return;
     }
@@ -248,11 +384,12 @@ export function createCodexAppServerDriver({ config, logger = console }) {
       const itemMsg = Array.isArray(turn.items)
         ? turn.items.filter((i) => i?.type === "agentMessage" && typeof i.text === "string").at(-1)?.text
         : "";
-      const lastMessage = itemMsg || active.lastAgentMessage || active.deltaBuffer || "";
+      const lastMessage = active.finalAgentMessage || itemMsg || active.lastAgentMessage || active.deltaBuffer || "";
       activeByThread.delete(threadId);
       void active.emit({
         type: "turn.completed",
-        status: turn.status || "completed",
+        status: turn.status || "failed",
+        testRuns: [...active.commandRuns.values()],
         lastMessage,
         diff: active.diff,
         tokenUsage: active.tokenUsage,
@@ -264,7 +401,7 @@ export function createCodexAppServerDriver({ config, logger = console }) {
   function handleServerRequest(id, method, params) {
     const threadId = params?.threadId || "";
     const active = threadId ? activeByThread.get(threadId) : null;
-    if (!active) {
+    if (!active || (params?.turnId && active.turnId && params.turnId !== active.turnId)) {
       sendServerError(id, -32001, `no active task for thread ${threadId}`);
       return;
     }
@@ -285,24 +422,7 @@ export function createCodexAppServerDriver({ config, logger = console }) {
         });
         return;
       }
-      const a = params?.arguments || {};
-      const q = {
-        id: "ask_coordinator",
-        header: String(a.header || "Codex question"),
-        question: String(a.question || ""),
-        options: Array.isArray(a.options) ? a.options : [],
-        allow_other: a.allow_other !== false,
-      };
-      void active.emit({
-        type: "turn.pending_request",
-        ...base,
-        kind: "ask_coordinator",
-        isBlocking: true,
-        payload: {
-          questions: [q],
-          reply_hint: "Call a2a_task_reply(task_id, ask_id, text=...) to answer and resume this turn.",
-        },
-      });
+      emitCoordinatorAsk(active, base, params?.arguments);
       return;
     }
 
@@ -315,7 +435,8 @@ export function createCodexAppServerDriver({ config, logger = console }) {
         payload: {
           questions: Array.isArray(params?.questions) ? params.questions : [],
           auto_resolution_ms: params?.autoResolutionMs ?? null,
-          reply_hint: "Call a2a_task_reply(task_id, ask_id, answers=[...]) or text=...",
+          requires_human: active.mcpItems.has(params?.itemId) || params?.questions?.some((question) => question.isSecret) === true,
+          reply_hint: "Inspect the question source and any authorization/secret requirements before answering.",
         },
       });
       return;
@@ -334,6 +455,8 @@ export function createCodexAppServerDriver({ config, logger = console }) {
             cwd: params?.cwd || null,
             reason: params?.reason || null,
             command_actions: params?.commandActions || null,
+            additional_permissions: params?.additionalPermissions || null,
+            network_context: params?.networkApprovalContext || null,
             available_decisions: params?.availableDecisions || ["accept", "acceptForSession", "decline", "cancel"],
           },
           reply_hint: "Call a2a_task_reply(task_id, ask_id, decision='accept' | 'decline' | 'cancel')",
@@ -395,8 +518,8 @@ export function createCodexAppServerDriver({ config, logger = console }) {
   }
 
   async function ensureConnected() {
-    if (proc && !proc.killed && proc.exitCode === null) return;
     if (connectPromise) return connectPromise;
+    if (proc && !proc.killed && proc.exitCode === null) return;
 
     connectPromise = (async () => {
       const bin = resolveCodexBinary(codexCfg.bin);
@@ -404,9 +527,24 @@ export function createCodexAppServerDriver({ config, logger = console }) {
       connGen += 1;
       const myGen = connGen;
 
+      const cacheKey = createHash("sha256").update(codexCfg.home).digest("hex").slice(0, 16);
+      const cacheRoot = path.join(os.tmpdir(), `a2a-codex-cache-${cacheKey}`);
+      const temp = cacheRoot;
+      fs.mkdirSync(temp, { recursive: true, mode: 0o700 });
+      const pytestCache = path.join(cacheRoot, "pytest").split(path.sep).join("/");
       const child = spawn(bin, args, {
         stdio: ["pipe", "pipe", "pipe"],
-        env: { ...process.env, CODEX_HOME: codexCfg.home },
+        env: {
+          ...process.env,
+          CODEX_HOME: codexCfg.home,
+          TEMP: temp,
+          TMP: temp,
+          TMPDIR: temp,
+          npm_config_cache: path.join(cacheRoot, "npm"),
+          PIP_CACHE_DIR: path.join(cacheRoot, "pip"),
+          PYTEST_CACHE_DIR: pytestCache,
+          PYTEST_ADDOPTS: [process.env.PYTEST_ADDOPTS, `-o cache_dir="${pytestCache}"`].filter(Boolean).join(" "),
+        },
         windowsHide: true,
       });
       proc = child;
@@ -438,8 +576,11 @@ export function createCodexAppServerDriver({ config, logger = console }) {
         }
       });
 
-      child.on("exit", (code, signal) => {
-        if (proc === child) proc = null;
+      const onDisconnect = (code, signal) => {
+        if (proc !== child) return;
+        proc = null;
+        mcpByThread.clear();
+        threadWarnings.clear();
         for (const [id, entry] of pendingRpc.entries()) {
           clearTimeout(entry.timer);
           pendingRpc.delete(id);
@@ -454,6 +595,12 @@ export function createCodexAppServerDriver({ config, logger = console }) {
             error: `codex_app_server_exited (gen=${myGen}, code=${code})`,
           });
         }
+      };
+      child.once("exit", onDisconnect);
+      child.once("error", (err) => onDisconnect(err.code || err.message, null));
+      child.stdin.on("error", (err) => {
+        onDisconnect(err.code || err.message, null);
+        child.kill();
       });
 
       await rpcCall("initialize", {
@@ -465,28 +612,64 @@ export function createCodexAppServerDriver({ config, logger = console }) {
 
     try {
       await connectPromise;
+    } catch (err) {
+      proc?.kill();
+      throw err;
     } finally {
       connectPromise = null;
     }
   }
 
-  function auditEffectiveConfig(requestedCwd, res, threadId) {
+  async function auditEffectiveConfig(requestedCwd, res, threadId, sandbox, approvalPolicy) {
     const actualCwd = String(res?.cwd || "");
-    if (actualCwd && normalizePathKey(actualCwd) !== normalizePathKey(requestedCwd)) {
-      throw new A2AError("effective_config_mismatch", `effective cwd "${actualCwd}" does not match requested "${requestedCwd}"`);
+    if (!actualCwd || normalizePathKey(actualCwd) !== normalizePathKey(requestedCwd)) {
+      throw new A2AError("effective_config_mismatch", "Codex worker returned a different or missing working directory");
     }
-    const sources = Array.isArray(res?.instructionSources) ? res.instructionSources : [];
-    const unexpectedSources = sources.filter((s) => normalizePathKey(s).includes("\\.codex\\agents.md") || normalizePathKey(s).includes("/.codex/agents.md"));
+    const effectiveSandbox = res?.sandbox;
+    const expectedType = sandbox === "read-only" ? "readOnly" : "workspaceWrite";
+    const unexpectedRoots = (effectiveSandbox?.writableRoots || []).some(
+      (root) => normalizePathKey(root) !== normalizePathKey(requestedCwd),
+    );
+    if (effectiveSandbox?.type !== expectedType || effectiveSandbox.networkAccess !== false || unexpectedRoots
+      || res.approvalPolicy !== approvalPolicy || res.approvalsReviewer !== codexCfg.approvalsReviewer) {
+      throw new A2AError("effective_config_mismatch", "Codex worker sandbox or approval settings differ from the configured policy");
+    }
+
+    const sources = Array.isArray(res.instructionSources) ? res.instructionSources : [];
+    const disabledServers = new Set(["dsh_a2a", ...(codexCfg.disabledMcpServers || [])].map((name) => name.toLowerCase()));
+    const servers = [];
+    let cursor = null;
+    do {
+      const page = await rpcCall("mcpServerStatus/list", { threadId, cursor, detail: "toolsAndAuthOnly" });
+      if (!Array.isArray(page?.data)) {
+        throw new A2AError("effective_config_mismatch", "Codex worker returned no MCP inventory");
+      }
+      for (const server of page.data) {
+        if (server.runtimeStatus === "disabled") continue;
+        const name = server.name.toLowerCase();
+        const recursiveTools = Object.keys(server.tools || {}).some((key) => /(?:^|__)(?:a2a_task_send|dsh_task_send)$/i.test(key));
+        if (disabledServers.has(name) || /^a2a(?:[-_]core)?$/.test(name) || recursiveTools) {
+          throw new A2AError("effective_config_mismatch", `recursive or disabled MCP server is active: ${server.name}`);
+        }
+        servers.push(server.name);
+      }
+      cursor = page.nextCursor || null;
+    } while (cursor);
+
+    const hookList = codexCfg.disableHooks ? await rpcCall("hooks/list", { threadId }) : null;
+    if (hookList && (!Array.isArray(hookList.data) || hookList.data.some((entry) => entry.hooks?.some((hook) => hook.enabled)))) {
+      throw new A2AError("effective_config_mismatch", "Codex worker hooks are enabled despite the worker policy");
+    }
+
     return {
-      model: res?.model || null,
-      effort: res?.reasoningEffort || null,
+      model: res.model || null,
+      effort: res.reasoningEffort || null,
       cwd: actualCwd,
-      sandbox: res?.sandbox || null,
-      approvalPolicy: res?.approvalPolicy || null,
-      approvalsReviewer: res?.approvalsReviewer || null,
+      sandbox: effectiveSandbox,
+      approvalPolicy: res.approvalPolicy,
+      approvalsReviewer: res.approvalsReviewer,
       instructionSources: sources,
-      sharedGlobalAgentsMd: unexpectedSources.length > 0,
-      mcpServers: mcpByThread.get(threadId) || {},
+      mcpServers: servers,
       warnings: threadWarnings.get(threadId) || [],
     };
   }
@@ -499,7 +682,9 @@ export function createCodexAppServerDriver({ config, logger = console }) {
       sessionResume: true,
       turnSteer: true,
       sharedWorkspace: true,
-      dynamicTools: true,
+      get dynamicTools() { return confirmedDynamicTools && supportsDynamicTools; },
+      get coordinatorMcpFallback() { return !supportsDynamicTools; },
+      structuredTurnOutcome: true,
     },
 
     async health() {
@@ -519,6 +704,41 @@ export function createCodexAppServerDriver({ config, logger = console }) {
       } catch (err) {
         return { ok: false, authOk: false, detail: String(err?.message ?? err) };
       }
+    },
+
+    async checkDispatch({ model } = {}) {
+      await ensureConnected();
+      const acct = await rpcCall("account/read", { refreshToken: false });
+      if (!acct?.account) throw new A2AError("worker_not_authenticated", "Codex worker account is not authenticated");
+      if (acct.account.type !== "chatgpt") return;
+      const limits = await rpcCall("account/rateLimits/read", {}, 5_000).catch((err) => {
+        logger.warn?.(`Codex account quota check unavailable: ${err.message}`);
+        return null;
+      });
+      if (!limits) return;
+      const buckets = Object.values(limits.rateLimitsByLimitId || {});
+      const snapshots = [limits.rateLimits, ...buckets.filter((bucket) => bucket?.normalModelSlug === model)].filter(Boolean);
+      const now = Date.now() / 1000;
+      const exhausted = snapshots.some((bucket) => bucket.spendControlReached || bucket.rateLimitReachedType
+        || [bucket.primary, bucket.secondary].some((window) => window?.usedPercent >= 100 && (!window.resetsAt || window.resetsAt > now)));
+      if (limits.ordinaryUsageAllowed === false || exhausted) {
+        const resets = snapshots.flatMap((bucket) => [bucket.primary?.resetsAt, bucket.secondary?.resetsAt]).filter((reset) => reset > now);
+        throw new A2AError("quota_exhausted", "Codex ChatGPT usage is exhausted", { reset_at: resets.length ? Math.max(...resets) : null });
+      }
+    },
+
+    async inspectTurn({ nativeSessionId, nativeTurnId }) {
+      if (!nativeSessionId || !nativeTurnId) return null;
+      await ensureConnected();
+      let cursor = null;
+      for (let page = 0; page < 4; page++) {
+        const result = await rpcCall("thread/turns/list", { threadId: nativeSessionId, cursor, limit: 25 }, 5_000);
+        const turn = result?.data?.find((item) => item.id === nativeTurnId);
+        if (turn) return { status: turn.status, error: turn.error?.message || null };
+        cursor = result?.nextCursor;
+        if (!cursor) break;
+      }
+      return null;
     },
 
     async inspectBState({ nativeSessionId = "" } = {}) {
@@ -568,59 +788,60 @@ export function createCodexAppServerDriver({ config, logger = console }) {
       const approvalPolicy = options.approvalPolicy || codexCfg.approvalPolicy;
       const sandbox = options.sandbox || codexCfg.sandbox;
       const model = options.model || codexCfg.defaultModel;
-
-      if (existingSessionId) {
-        try {
-          const resumed = await rpcCall("thread/resume", {
-            threadId: existingSessionId,
-            cwd,
-            model,
-            sandbox,
-            approvalPolicy,
-            approvalsReviewer: codexCfg.approvalsReviewer,
-            developerInstructions: WORKER_DEVELOPER_INSTRUCTIONS,
-            excludeTurns: true,
-          });
-          const tid = resumed?.thread?.id || existingSessionId;
-          return {
-            nativeSessionId: tid,
-            reused: true,
-            effectiveConfig: auditEffectiveConfig(cwd, resumed, tid),
-          };
-        } catch (err) {
-          logger.warn?.(`thread/resume(${existingSessionId}) failed (${err?.message}); starting fresh thread`);
-        }
-      }
-
-      const startParams = {
-        cwd,
-        model,
-        sandbox,
-        approvalPolicy,
+      const params = {
+        cwd, model, sandbox, approvalPolicy,
         approvalsReviewer: codexCfg.approvalsReviewer,
         developerInstructions: WORKER_DEVELOPER_INSTRUCTIONS,
-        ephemeral: false,
-        ...(supportsDynamicTools ? { dynamicTools: [ASK_COORDINATOR_TOOL] } : {}),
       };
+      const method = existingSessionId ? "thread/resume" : "thread/start";
+      if (existingSessionId) {
+        params.threadId = existingSessionId;
+        params.excludeTurns = true;
+      } else {
+        params.ephemeral = false;
+        if (supportsDynamicTools) params.dynamicTools = [ASK_COORDINATOR_TOOL];
+      }
 
-      let started;
-      try {
-        started = await rpcCall("thread/start", startParams);
-      } catch (err) {
-        if (supportsDynamicTools && /dynamicTools|unknown field/i.test(String(err?.message || ""))) {
-          supportsDynamicTools = false;
-          delete startParams.dynamicTools;
-          started = await rpcCall("thread/start", startParams);
-        } else {
+      const useCoordinatorMcp = async () => {
+        const endpoint = await coordinatorConfig();
+        params.config = endpoint.config;
+        try {
+          const result = await rpcCall(method, params);
+          if (!result?.thread?.id) throw new A2AError("worker_thread_missing", "Codex returned no worker thread");
+          for (const [routePath, route] of coordinatorRoutes) {
+            if (route.threadId === result.thread.id) coordinatorRoutes.delete(routePath);
+          }
+          endpoint.route.threadId = result.thread.id;
+          return result;
+        } catch (err) {
+          coordinatorRoutes.delete(endpoint.routePath);
           throw err;
         }
+      };
+
+      let result;
+      if (!supportsDynamicTools) {
+        result = await useCoordinatorMcp();
+      } else {
+        try {
+          result = await rpcCall(method, params);
+          if (params.dynamicTools && result?.thread?.id) confirmedDynamicTools = true;
+        } catch (err) {
+          if (!params.dynamicTools || !/dynamic\s*_?\s*tools/i.test(String(err?.message || ""))) throw err;
+          supportsDynamicTools = false;
+          logger.warn?.("Codex rejected dynamic tools. Using the blocking coordinator MCP tool.");
+          delete params.dynamicTools;
+          result = await useCoordinatorMcp();
+        }
       }
-      const tid = started?.thread?.id;
-      if (!tid) throw new A2AError("thread_start_failed", "codex thread/start returned no thread.id");
+      const tid = result?.thread?.id;
+      if (!tid || (existingSessionId && tid !== existingSessionId)) {
+        throw new A2AError("worker_thread_mismatch", "Codex did not return the requested worker thread");
+      }
       return {
         nativeSessionId: tid,
-        reused: false,
-        effectiveConfig: auditEffectiveConfig(cwd, started, tid),
+        reused: Boolean(existingSessionId),
+        effectiveConfig: await auditEffectiveConfig(cwd, result, tid, sandbox, approvalPolicy),
       };
     },
 
@@ -633,6 +854,9 @@ export function createCodexAppServerDriver({ config, logger = console }) {
         emit,
         deltaBuffer: "",
         lastAgentMessage: "",
+        finalAgentMessage: "",
+        commandRuns: new Map(),
+        mcpItems: new Set(),
         diff: "",
         tokenUsage: {},
       });
@@ -651,7 +875,8 @@ export function createCodexAppServerDriver({ config, logger = console }) {
         });
         const turnId = res?.turn?.id || "";
         const active = activeByThread.get(nativeSessionId);
-        if (active && turnId) active.turnId = turnId;
+        if (!turnId) throw new A2AError("turn_start_failed", "Codex returned no active turn ID");
+        if (active) active.turnId = turnId;
         return { nativeTurnId: turnId };
       } catch (err) {
         activeByThread.delete(nativeSessionId);
@@ -674,6 +899,7 @@ export function createCodexAppServerDriver({ config, logger = console }) {
         throw new A2AError("ask_stale", "codex app-server connection rotated before reply");
       }
       if (kind === "ask_coordinator") {
+        if (requestRef.mcpReply) return requestRef.mcpReply(reply);
         sendServerReply(requestRef.id, {
           contentItems: [{ type: "inputText", text: String(reply.text ?? "") }],
           success: reply.success !== false,
@@ -724,6 +950,10 @@ export function createCodexAppServerDriver({ config, logger = console }) {
     },
 
     async shutdown() {
+      coordinatorServer?.closeAllConnections();
+      coordinatorServer?.close();
+      coordinatorServer = null;
+      coordinatorRoutes.clear();
       if (proc && !proc.killed) {
         proc.kill();
         proc = null;

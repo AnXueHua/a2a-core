@@ -1,62 +1,33 @@
 # a2a-core
 
-A decoupled, zero-dependency Agent-to-Agent (**A2A**) orchestration core built on **Node.js (`node:sqlite`)** with pluggable **Leader Adapters** (A-side control plane) and **Worker Drivers** (B-side execution plane).
+Decoupled, harness-agnostic A2A core (`Node >= 24`, built-in `node:sqlite`, zero external dependencies) with pluggable **Leader Adapters** and **Worker Drivers**.
 
-It enables long-lived, bidirectional human-in-the-loop collaboration between an orchestrating agent (e.g., **Antigravity**) and an engineering worker (e.g., **Codex** via `codex app-server`), supporting mid-turn questions, approval routing, session affinity, and shared-workspace safety.
+- **v1 Primary Flow:** A-side (**Antigravity**, user control plane) <-> B-side (**Codex** via `codex app-server --stdio`, engineering worker).
+- **Non-occupied B-side:** By default uses `~/.codex` with per-process worker overrides (`--disable hooks`, disabled `dsh_a2a`/`node_repl`/`freecad`, `notify=[]`) and calls `thread/unsubscribe` after each turn so threads remain unlocked in Codex Desktop; syncs user-edited B-side `model`/`reasoningEffort` via `thread/read` before the next turn. Set `A2A_CODEX_HOME` or `codexHome` in `a2a.config.json` for strict home isolation.
 
----
+Runtime data defaults to the private user directory `~/.a2a-core`. Set `A2A_DATA_DIR` to the previous project’s `.a2a-data` directory to reuse its existing ledger. The e2e script uses a temporary repository, consumes Codex quota, and records approval prompts and observed command exits.
 
-## Prerequisites
+## Quick Commands
 
-- **Node.js `>= 24`** (uses built-in `node:sqlite`; zero third-party `npm` dependencies)
-- **Git** (for workspace pre/post diff tracking)
-- **Codex CLI** authenticated with your OpenAI / ChatGPT account (for the built-in `codex` driver)
-
----
-
-## Installation
-
-### 1. Clone the Repository
-
-```bash
-git clone <your-repo-url> a2a-core
-cd a2a-core
-```
-
-### 2. Verify Locally
-
-```bash
+```powershell
 npm test
+npm run e2e:codex
 ```
 
-### 3. Register in Your MCP Client (Antigravity)
+## Antigravity Wiring
 
-Add `a2a-core` to `~/.gemini/config/mcp_config.json` (or `<workspace>/.agents/mcp_config.json`):
+1. Register in `~/.gemini/config/mcp_config.json`:
 
 ```json
 {
   "mcpServers": {
     "a2a-core": {
       "command": "node",
-      "args": ["/path/to/a2a-core/src/adapter-mcp.mjs"],
+      "args": ["D:\\Code\\a2a-core\\src\\adapter-mcp.mjs"],
       "timeoutSeconds": 600
     }
   }
 }
 ```
 
-### 4. Install the A-Side Delegation Rule
-
-Copy [`rules/antigravity-a2a-core.md`](rules/antigravity-a2a-core.md) to `~/.gemini/config/rules/a2a-core.md` (global) or `<workspace>/.agents/rules/a2a-core.md` (project-scoped), then refresh **MCP Servers** in Antigravity.
-
-*(Optional)* Copy [`a2a.config.example.json`](a2a.config.example.json) to `a2a.config.json` to customize `codexHome`, sandbox defaults, or model allowlists.
-
----
-
-## Documentation
-
-- [Architecture & Protocol](docs/architecture.md) — 3-layer design, task state machine, `INPUT_REQUIRED` / `ask_id` lifecycle, non-occupied B-side
-- [Configuration](docs/configuration.md) — `a2a.config.json`, environment variables, `codexHome` isolation vs shared desktop mode
-- [MCP Tools Reference](docs/mcp-tools.md) — All 9 `a2a_*` tools and the A/B model-confirmation workflow
-- [Developer & Extension Guide](docs/developer-guide.md) — Directory layout and how to implement a new `WorkerDriver` or `LeaderAdapter`
-- [Testing & Verification](docs/testing.md) — Offline suite (`npm test`) and live Codex E2E (`npm run e2e:codex`)
+2. Copy `rules/antigravity-a2a-core.md` to `~/.gemini/config/rules/a2a-core.md` (or `<workspace>/.agents/rules/a2a-core.md`).

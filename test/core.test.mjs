@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { startDaemon } from "../src/daemon.mjs";
 import { loadConfig } from "../src/config.mjs";
 import { createA2AEngine } from "../src/core/engine.mjs";
+import { validateWorkspaceCwd } from "../src/core/policy.mjs";
+import { captureWorkspaceStatus, diffWorkspaceSnapshots } from "../src/core/workspace.mjs";
 import { openLedger } from "../src/core/ledger.mjs";
 import { assertWorkerDriver } from "../src/drivers/driver.mjs";
 import { createFakeDriver } from "./fake-driver.mjs";
@@ -472,5 +475,278 @@ test("7. MCP stdio adapter exposes all 9 tools and handles initialize/tools/list
     assert.ok(list.result.tools.some((t) => t.name === "a2a_task_steer"));
   } finally {
     child.kill();
+  }
+});
+
+test("8. Permissions and elicitation require explicit decisions", async () => {
+  const { engine, repoA, cleanup } = makeTempSetup();
+  const requested = { network: { enabled: true } };
+  const replies = [];
+  engine.registerDriver(createFakeDriver("codex", {
+    async onTurn({ ask, emit }) {
+      replies.push(await ask("permissions_approval", { approval: { permissions: requested } }));
+      replies.push(await ask("elicitation", { approval: { reason: "Test fixture" } }));
+      await emit({
+        type: "turn.completed",
+        status: "completed",
+        lastMessage: JSON.stringify({ outcome: "done", summary: "exercised explicit decisions", questions: [], test_runs: [] }),
+      });
+    },
+  }));
+  try {
+    const task = await engine.taskSend({
+      cwd: repoA, instruction: "exercise approval mapping", idempotency_key: "key-approve-8",
+      model: "gpt-6.2-sol", effort: "low",
+    });
+    const start = await engine.taskWait({ task_id: task.task_id, wait_ms: 1000 });
+    const reply = (ask, params) => engine.taskReply({ task_id: task.task_id, ask_id: ask.ask_id, ...params });
+    await assert.rejects(() => reply(start.pending_input, {}));
+    await assert.rejects(() => reply(start.pending_input, { decision: "typo" }));
+    await reply(start.pending_input, { decision: "cancel" });
+    assert.deepEqual(replies[0].permissions, {});
+    const next = await engine.taskWait({ task_id: task.task_id, wait_ms: 1000 });
+    assert.equal(next.pending_input.kind, "elicitation");
+    await assert.rejects(() => reply(next.pending_input, {}));
+    await reply(next.pending_input, { decision: "decline" });
+    const done = await engine.taskWait({ task_id: task.task_id, wait_ms: 1000 });
+    assert.equal(done.state, "COMPLETED");
+    assert.equal(replies[1].action, "decline");
+  } finally {
+    await engine.shutdown();
+    cleanup();
+  }
+});
+
+test("9. Simultaneous submissions share one workspace writer and replay an identical key", async () => {
+  const { engine, repoA, cleanup } = makeTempSetup();
+  let release;
+  const waitForRelease = new Promise((resolve) => { release = resolve; });
+  const driver = createFakeDriver("codex", {
+    async onTurn({ emit }) {
+      await waitForRelease;
+      await emit({
+        type: "turn.completed",
+        status: "completed",
+        lastMessage: JSON.stringify({ outcome: "done", summary: "ok", questions: [], test_runs: [] }),
+      });
+    },
+  });
+  engine.registerDriver(driver);
+  try {
+    const first = {
+      cwd: repoA, session_key: "writer-A", idempotency_key: "key-first-9",
+      instruction: "first writer", model: "gpt-6.2-sol", effort: "low",
+    };
+    const next = { ...first, session_key: "writer-B", idempotency_key: "key-next-9", instruction: "next writer" };
+    const [submitted, duplicate, queued] = await Promise.all([
+      engine.taskSend(first), engine.taskSend(first), engine.taskSend(next),
+    ]);
+    assert.equal(submitted.task_id, duplicate.task_id);
+    assert.equal(Number(Boolean(submitted.duplicate)) + Number(Boolean(duplicate.duplicate)), 1);
+    assert.equal(queued.state, "QUEUED");
+    assert.equal(driver.calls.startTurn.length, 1);
+    release();
+    for (const task of [submitted, queued]) {
+      assert.equal((await engine.taskWait({ task_id: task.task_id, wait_ms: 1000 })).state, "COMPLETED");
+    }
+  } finally {
+    await engine.shutdown();
+    cleanup();
+  }
+});
+
+test("10. Canceling a turn-end question releases the workspace without interrupting an idle thread", async () => {
+  const { engine, repoA, cleanup } = makeTempSetup();
+  const driver = createFakeDriver("codex", {
+    async onTurn({ emit, instruction }) {
+      const questions = [{ id: "choice", question: "Which option?" }];
+      const outcome = instruction === "first" ? "needs_input" : "done";
+      await emit({
+        type: "turn.completed",
+        status: "completed",
+        lastMessage: JSON.stringify({ outcome, summary: instruction, questions, test_runs: [] }),
+      });
+    },
+  });
+  let interrupts = 0;
+  driver.interruptTurn = async () => {
+    interrupts++;
+    return { accepted: false };
+  };
+  engine.registerDriver(driver);
+  try {
+    const base = { cwd: repoA, model: "gpt-6.2-sol", effort: "low" };
+    const first = await engine.taskSend({ ...base, instruction: "first", idempotency_key: "key-first-10" });
+    const ask = await engine.taskWait({ task_id: first.task_id, wait_ms: 1000 });
+    assert.equal(ask.pending_input.live, false);
+    const next = await engine.taskSend({ ...base, instruction: "next", idempotency_key: "key-next-10" });
+    assert.equal(next.state, "QUEUED");
+    const canceled = await engine.taskCancel({ task_id: first.task_id });
+    assert.equal(canceled.state, "CANCELED");
+    assert.equal(interrupts, 0);
+    await assert.rejects(
+      () => engine.taskReply({ task_id: first.task_id, ask_id: ask.pending_input.ask_id, text: "late answer" }),
+      (error) => error.code === "ask_stale",
+    );
+    assert.equal((await engine.taskWait({ task_id: next.task_id, wait_ms: 1000 })).state, "COMPLETED");
+  } finally {
+    await engine.shutdown();
+    cleanup();
+  }
+});
+
+test("11. Codex completion requires a valid outcome and records observed command exits", async () => {
+  const { engine, repoA, cleanup } = makeTempSetup();
+  const driver = createFakeDriver("codex", {
+    async onTurn({ instruction, emit }) {
+      await emit({
+        type: "turn.completed",
+        status: "completed",
+        lastMessage: instruction === "invalid" ? "No result" : JSON.stringify({
+          outcome: "done", summary: "one observed command", questions: [],
+          test_runs: [{ command: "unobserved test", cwd: repoA, exit_code: 0, summary: "model report" }],
+        }),
+        testRuns: instruction === "invalid" ? [] : [
+          { command: "observed test", cwd: repoA, exit_code: 0, status: "completed" },
+        ],
+      });
+    },
+  });
+  driver.capabilities.structuredTurnOutcome = true;
+  engine.registerDriver(driver);
+  try {
+    const base = { cwd: repoA, model: "gpt-6.2-sol", effort: "low" };
+    const invalid = await engine.taskSend({ ...base, instruction: "invalid", idempotency_key: "key-invalid-11" });
+    assert.equal((await engine.taskWait({ task_id: invalid.task_id, wait_ms: 1000 })).state, "FAILED");
+    const verified = await engine.taskSend({ ...base, instruction: "verified", idempotency_key: "key-verified-11" });
+    const done = await engine.taskWait({ task_id: verified.task_id, wait_ms: 1000 });
+    assert.equal(done.state, "COMPLETED");
+    assert.deepEqual(done.test_runs.map(({ command, exit_code }) => [command, exit_code]), [["observed test", 0]]);
+  } finally {
+    await engine.shutdown();
+    cleanup();
+  }
+});
+
+test("12. Worktree subdirectories share a lock and snapshots detect edits to already dirty files", async () => {
+  const { repoA, cleanup } = makeTempSetup();
+  try {
+    const subdir = path.join(repoA, "nested");
+    fs.mkdirSync(subdir);
+    const file = path.join(subdir, "tracked.txt");
+    const untracked = path.join(subdir, "untracked.txt");
+    const git = (...args) => execFileSync("git", ["-C", repoA, ...args], { stdio: "ignore", windowsHide: true });
+    git("init");
+    fs.writeFileSync(file, "baseline");
+    git("add", "nested/tracked.txt");
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--no-gpg-sign", "-m", "Baseline");
+    assert.equal(validateWorkspaceCwd(repoA).workspaceKey, validateWorkspaceCwd(subdir).workspaceKey);
+
+    fs.writeFileSync(file, "staged before");
+    git("add", "nested/tracked.txt");
+    fs.writeFileSync(file, "dirty before");
+    fs.writeFileSync(untracked, "untracked before");
+    const before = await captureWorkspaceStatus(subdir);
+    fs.writeFileSync(file, "staged after");
+    git("add", "nested/tracked.txt");
+    fs.writeFileSync(file, "dirty after");
+    fs.writeFileSync(untracked, "untracked after");
+    const after = await captureWorkspaceStatus(repoA);
+    assert.equal(before.available, true);
+    assert.equal(after.available, true);
+    assert.deepEqual(after.staged, before.staged);
+    assert.deepEqual(after.unstaged, before.unstaged);
+    assert.deepEqual(after.untracked, before.untracked);
+    assert.deepEqual(diffWorkspaceSnapshots(before, after).newly_changed_entries.sort(),
+      ["M nested/tracked.txt", "M nested/tracked.txt", "nested/untracked.txt"]);
+  } finally {
+    cleanup();
+  }
+});
+
+test("13. A second daemon cannot open or recover a live daemon's ledger", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "a2a-daemon-test-"));
+  const dataDir = path.join(dir, "data");
+  const overrides = {
+    dataDir,
+    dbPath: path.join(dataDir, "test.db"),
+    portFile: path.join(dataDir, "port.txt"),
+    tokenFile: path.join(dataDir, "token.txt"),
+  };
+  let daemon;
+  try {
+    daemon = await startDaemon(overrides);
+    const endpoint = fs.readFileSync(overrides.portFile, "utf8");
+    await assert.rejects(() => startDaemon(overrides), /ledger lock/i);
+    assert.equal(fs.readFileSync(overrides.portFile, "utf8"), endpoint);
+    await daemon.stop();
+    daemon = await startDaemon(overrides);
+    assert.ok(daemon.port > 0);
+  } finally {
+    await daemon?.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("14. Concurrent reply and steer retries each submit once and cache their acknowledgments", async () => {
+  const { engine, repoA, cleanup } = makeTempSetup();
+  const requestAsk = Promise.withResolvers();
+  const allowSteer = Promise.withResolvers();
+  const allowReply = Promise.withResolvers();
+  const driver = createFakeDriver("codex", {
+    async onTurn({ ask, emit }) {
+      await requestAsk.promise;
+      await ask("ask_coordinator", { questions: [{ id: "choice", question: "Which option?" }] });
+      await emit({
+        type: "turn.completed",
+        status: "completed",
+        lastMessage: JSON.stringify({ outcome: "done", summary: "answered", questions: [], test_runs: [] }),
+      });
+    },
+  });
+  const steer = driver.steerTurn;
+  driver.steerTurn = async (params) => {
+    await allowSteer.promise;
+    return steer(params);
+  };
+  let replies = 0;
+  const resolvePending = driver.resolvePendingRequest;
+  driver.resolvePendingRequest = async (params) => {
+    replies++;
+    await allowReply.promise;
+    return resolvePending(params);
+  };
+  engine.registerDriver(driver);
+  try {
+    const task = await engine.taskSend({
+      cwd: repoA, instruction: "ask after steering", idempotency_key: "key-active-14",
+      model: "gpt-6.2-sol", effort: "low",
+    });
+    const active = await engine.taskGet({ task_id: task.task_id });
+    const update = {
+      task_id: task.task_id, expected_turn_id: active.active_turn_id,
+      instruction: "updated input", idempotency_key: "key-steer-14",
+    };
+    const firstSteer = engine.taskSteer(update);
+    await assert.rejects(() => engine.taskSteer(update), (error) => error.code === "steer_delivery_unknown");
+    allowSteer.resolve();
+    assert.equal((await firstSteer).accepted, true);
+    assert.equal((await engine.taskSteer(update)).duplicate, true);
+    assert.equal(driver.calls.steerTurn.length, 1);
+
+    requestAsk.resolve();
+    const waiting = await engine.taskWait({ task_id: task.task_id, wait_ms: 1000 });
+    const reply = { task_id: task.task_id, ask_id: waiting.pending_input.ask_id, text: "answer" };
+    const firstReply = engine.taskReply(reply);
+    await assert.rejects(() => engine.taskReply(reply), (error) => error.code === "ask_delivery_unknown");
+    await assert.rejects(() => engine.taskReply({ ...reply, text: "conflict" }), (error) => error.code === "ask_conflict");
+    allowReply.resolve();
+    assert.equal((await firstReply).accepted, true);
+    assert.equal((await engine.taskReply(reply)).duplicate, true);
+    assert.equal(replies, 1);
+    assert.equal((await engine.taskWait({ task_id: task.task_id, wait_ms: 1000 })).state, "COMPLETED");
+  } finally {
+    await engine.shutdown();
+    cleanup();
   }
 });

@@ -3,6 +3,8 @@ import path from "node:path";
 import { A2AError } from "./constants.mjs";
 import { normalizePathKey } from "../config.mjs";
 
+import { findWorktreeRoot } from "./workspace.mjs";
+
 const ALLOWED_SANDBOXES = new Set(["read-only", "workspace-write"]);
 const ALLOWED_APPROVALS = new Set(["on-request", "untrusted", "never"]);
 
@@ -18,7 +20,13 @@ export function validateWorkspaceCwd(rawCwd) {
   }
   if (!st.isDirectory()) throw new A2AError("invalid_cwd", `cwd is not a directory: ${s}`);
   const resolved = path.resolve(s);
-  return { cwd: resolved, workspaceKey: normalizePathKey(resolved) };
+  const cwdKey = normalizePathKey(resolved);
+  try {
+    const worktreeRoot = findWorktreeRoot(resolved);
+    return { cwd: resolved, cwdKey, workspaceKey: worktreeRoot ? normalizePathKey(worktreeRoot) : cwdKey };
+  } catch {
+    throw new A2AError("workspace_unavailable", "could not determine the Git worktree for " + resolved);
+  }
 }
 
 export function validateDriverPolicy(config, driverName, requested = {}) {

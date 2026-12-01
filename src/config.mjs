@@ -23,7 +23,7 @@ export function loadConfig(overrides = {}) {
   }
 
   const dataDir = path.resolve(
-    expandHome(overrides.dataDir || process.env.A2A_DATA_DIR || fileCfg.dataDir || path.join(REPO_ROOT, ".a2a-data")),
+    expandHome(overrides.dataDir || process.env.A2A_DATA_DIR || fileCfg.dataDir || path.join(os.homedir(), ".a2a-core")),
   );
 
   // Default to ~/.codex so B-side threads stay visible and operable in Codex Desktop,
@@ -61,7 +61,7 @@ export function loadConfig(overrides = {}) {
       allowedEfforts: fileCfg.codex?.allowedEfforts || ["low", "medium", "high", "xhigh", "max", "ultra"],
       defaultModel: fileCfg.codex?.defaultModel || "gpt-6.2-sol",
       defaultEffort: fileCfg.codex?.defaultEffort || "low",
-      disabledMcpServers: fileCfg.codex?.disabledMcpServers || [],
+      disabledMcpServers: fileCfg.codex?.disabledMcpServers || ["dsh_a2a", "node_repl", "freecad"],
       disableHooks: fileCfg.codex?.disableHooks ?? true,
       enableDefaultRequestUserInput: fileCfg.codex?.enableDefaultRequestUserInput ?? true,
       unsubscribeOnIdle: fileCfg.codex?.unsubscribeOnIdle ?? true,

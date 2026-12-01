@@ -113,6 +113,7 @@ export function openLedger(dbPath) {
   `);
 
   const TASK_PATCH_COLS = new Set([
+    "workspace_key",
     "native_session_id",
     "active_turn_id",
     "model",
@@ -368,6 +369,16 @@ export function openLedger(dbPath) {
         "UPDATE asks SET status = ?, reply_digest = ?, reply_ack_json = ?, resolved_at = ? WHERE ask_id = ?",
       ).run(status, reply_digest, reply_ack_json, resolved_at, askId);
       return this.getAsk(askId);
+    },
+
+    hasTimedOutClarification(taskId, turnId) {
+      return Boolean(db.prepare(
+        "SELECT 1 FROM asks WHERE task_id = ? AND turn_id = ? AND status = 'TIMED_OUT' AND kind IN ('clarification', 'ask_coordinator') LIMIT 1"
+      ).get(taskId, turnId));
+    },
+
+    setSteerAck(key, ack) {
+      db.prepare("UPDATE steers SET ack_json = ? WHERE idempotency_key = ?").run(JSON.stringify(ack), key);
     },
 
     getSteer(key) {

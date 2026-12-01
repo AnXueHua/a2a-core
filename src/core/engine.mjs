@@ -12,7 +12,7 @@ function canonicalDigest(obj) {
       return Object.keys(v)
         .sort()
         .reduce((acc, k) => {
-          acc[k] = sort(v[k]);
+          Object.defineProperty(acc, k, { value: sort(v[k]), enumerable: true });
           return acc;
         }, {});
     }
@@ -34,6 +34,8 @@ export function createA2AEngine({ config, ledger, logger = console }) {
   const drivers = new Map();
   const liveAsks = new Map(); // ask_id -> { taskId, driverName, requestRef, kind, isBlocking, connGen, timer }
   const waiters = new Map(); // task_id -> Set<() => void>
+  const finalizing = new Set();
+  let quotaRetry;
   let startQueuePromise = Promise.resolve();
 
   function withStartGate(fn) {
@@ -151,9 +153,18 @@ export function createA2AEngine({ config, ledger, logger = console }) {
     }
   }
 
+  function refreshInputState(taskId) {
+    if (ledger.getTask(taskId)?.state === "INPUT_REQUIRED" &&
+        !ledger.listOpenAsks(taskId).some((ask) => ask.is_blocking)) {
+      ledger.patchTask(taskId, { state: "WORKING" });
+    }
+    wakeTask(taskId);
+  }
+
   async function finalizeTask(taskId, finalState, extraPatch = {}) {
     const current = ledger.getTask(taskId);
-    if (!current || isTerminalState(current.state)) return current;
+    if (!current || isTerminalState(current.state) || finalizing.has(taskId)) return current;
+    finalizing.add(taskId);
     closeOpenAsksForTask(taskId, finalState === "CANCELED" ? "CANCELED" : "STALE");
     const postStatus = await captureWorkspaceStatus(current.cwd);
     const updated = ledger.patchTask(taskId, {
@@ -168,7 +179,8 @@ export function createA2AEngine({ config, ledger, logger = console }) {
       error_reason: updated.error_reason || null,
     });
     wakeTask(taskId);
-    void pumpQueue();
+    finalizing.delete(taskId);
+    void pumpQueue().catch((err) => logger.warn?.(err));
     return updated;
   }
 
@@ -253,25 +265,49 @@ export function createA2AEngine({ config, ledger, logger = console }) {
       return { kind, decision };
     }
     if (kind === "permissions_approval") {
-      const rawDecision = String(params.decision ?? params.text ?? "").trim().toLowerCase();
-      if (["reject", "deny", "decline", "no", "拒绝"].includes(rawDecision)) {
+      const decision = String(params.decision ?? "").trim().toLowerCase();
+      if (["decline", "deny", "reject", "cancel"].includes(decision)) {
         return { kind, permissions: {}, scope: "turn" };
       }
-      const granted = params.permissions ?? payload?.approval?.permissions ?? {};
-      const scope = params.scope === "session" ? "session" : "turn";
-      return { kind, permissions: granted, scope };
+      const requested = payload?.approval?.permissions;
+      const scope = params.scope ?? "turn";
+      const permissions = params.permissions ?? requested;
+      if (decision !== "accept" || !requested || !["turn", "session"].includes(scope) ||
+          (scope === "session" && payload.approval.scope === "turn") ||
+          !permissions || typeof permissions !== "object" || Array.isArray(permissions) ||
+          !permissionSubset(permissions, requested)) {
+        throw new A2AError("invalid_decision", "expected an explicit decision and a valid subset of requested permissions");
+      }
+      return { kind, permissions, scope };
     }
     if (kind === "elicitation") {
-      const action = String(params.decision ?? params.text ?? "accept").trim().toLowerCase();
-      if (["decline", "deny", "reject", "no"].includes(action)) return { kind, action: "decline", content: null };
-      if (action === "cancel") return { kind, action: "cancel", content: null };
-      return { kind, action: "accept", content: params.answers ?? params.content ?? {} };
+      const action = String(params.decision ?? "").trim().toLowerCase();
+      if (["decline", "cancel"].includes(action)) return { kind, action, content: null };
+      if (action !== "accept") throw new A2AError("invalid_decision", "expected accept, decline, or cancel");
+      return { kind, action, content: params.answers ?? params.content ?? {} };
     }
     throw new A2AError("invalid_ask_kind", `unsupported ask kind ${kind}`);
   }
 
+  function permissionSubset(granted, requested) {
+    if (Array.isArray(granted)) {
+      return Array.isArray(requested) && granted.every((item) =>
+        requested.some((candidate) => canonicalDigest(candidate) === canonicalDigest(item)));
+    }
+    if (granted && typeof granted === "object") {
+      return requested && typeof requested === "object" && !Array.isArray(requested) &&
+        Object.entries(granted).every(([key, value]) =>
+          Object.hasOwn(requested, key) && permissionSubset(value, requested[key]));
+    }
+    return granted === requested;
+  }
+
   function normalizeCommandDecision(raw, availableDecisions) {
-    if (raw && typeof raw === "object") return raw;
+    if (raw && typeof raw === "object") {
+      if (Array.isArray(availableDecisions) && availableDecisions.some((candidate) =>
+        canonicalDigest(candidate) === canonicalDigest(raw))) return raw;
+      throw new A2AError("invalid_decision", "command decision was not offered by the server");
+    }
     const s = String(raw ?? "").trim().toLowerCase();
     let mapped = s;
     if (["approve", "allow", "yes", "ok", "允许", "同意", "accept"].includes(s)) mapped = "accept";
@@ -304,7 +340,7 @@ export function createA2AEngine({ config, ledger, logger = console }) {
   function makeDriverEmitter(taskId, driver) {
     return async (ev) => {
       const task = ledger.getTask(taskId);
-      if (!task || isTerminalState(task.state)) return;
+      if (!task || isTerminalState(task.state) || finalizing.has(taskId)) return;
 
       if (ev.type === "turn.started") {
         ledger.patchTask(taskId, {
@@ -314,6 +350,9 @@ export function createA2AEngine({ config, ledger, logger = console }) {
         });
         ledger.appendEvent(taskId, "turn/started", { turn_id: ev.turnId });
         wakeTask(taskId);
+        if (task.state === "CANCEL_REQUESTED" && !task.active_turn_id && ev.turnId) {
+          await driver.interruptTurn({ taskId, nativeSessionId: task.native_session_id, nativeTurnId: ev.turnId });
+        }
         return;
       }
 
@@ -375,10 +414,7 @@ export function createA2AEngine({ config, ledger, logger = console }) {
             } catch {
               /* ignore if driver exited */
             }
-            const t = ledger.getTask(taskId);
-            if (t && t.state === "INPUT_REQUIRED") {
-              ledger.patchTask(taskId, { state: "WORKING" });
-            }
+            refreshInputState(taskId);
             ledger.appendEvent(taskId, "ask/timed_out", { ask_id: askId, kind: ev.kind });
             wakeTask(taskId);
           })();
@@ -406,6 +442,7 @@ export function createA2AEngine({ config, ledger, logger = console }) {
             ledger.appendEvent(taskId, "ask/server_resolved", { ask_id: row.ask_id });
           }
         }
+        refreshInputState(taskId);
         return;
       }
 
@@ -415,7 +452,7 @@ export function createA2AEngine({ config, ledger, logger = console }) {
         if (typeof lastMessage === "string" && lastMessage.trim().startsWith("{")) {
           parsedOutcome = parseJson(lastMessage, null);
         }
-        const testRuns = Array.isArray(parsedOutcome?.test_runs) ? parsedOutcome.test_runs : parseJson(task.test_runs_json, []);
+        const testRuns = [...parseJson(task.test_runs_json, []), ...(ev.testRuns ?? [])];
         const commonPatch = {
           last_message: lastMessage,
           ...(parsedOutcome ? { outcome_json: JSON.stringify(parsedOutcome) } : {}),
@@ -433,12 +470,25 @@ export function createA2AEngine({ config, ledger, logger = console }) {
           }
         }
 
-        if (ev.status === "interrupted" || task.state === "CANCEL_REQUESTED") {
+        if (ev.status === "interrupted") {
           await finalizeTask(taskId, "CANCELED", { ...commonPatch, error_reason: ev.error || "interrupted" });
           return;
         }
         if (ev.status === "failed") {
           await finalizeTask(taskId, "FAILED", { ...commonPatch, error_reason: ev.error || "turn_failed" });
+          return;
+        }
+        if (parsedOutcome?.outcome !== "needs_input" && ledger.hasTimedOutClarification(taskId, task.active_turn_id)) {
+          await finalizeTask(taskId, "FAILED", { ...commonPatch, error_reason: "needs_human" });
+          return;
+        }
+        if (driver.capabilities?.structuredTurnOutcome &&
+            (!parsedOutcome || !["done", "needs_input", "blocked"].includes(parsedOutcome.outcome) ||
+             typeof parsedOutcome.summary !== "string" || !Array.isArray(parsedOutcome.questions) ||
+             !Array.isArray(parsedOutcome.test_runs) ||
+             (parsedOutcome.outcome === "needs_input" && (!parsedOutcome.questions.length ||
+              parsedOutcome.questions.some((question) => !question?.id || !question?.question))))) {
+          await finalizeTask(taskId, "FAILED", { ...commonPatch, error_reason: "invalid_turn_outcome" });
           return;
         }
         if (parsedOutcome?.outcome === "needs_input") {
@@ -522,10 +572,11 @@ export function createA2AEngine({ config, ledger, logger = console }) {
 
   async function startTaskInternal(taskId) {
     const task = ledger.getTask(taskId);
-    if (!task || isTerminalState(task.state)) return task;
+    if (task?.state !== "STARTING") return task;
 
     const driver = getDriver(task.driver);
-    const sessionRow = task.session_key ? ledger.getSession(task.driver, task.workspace_key, task.session_key) : null;
+    const { cwdKey } = validateWorkspaceCwd(task.cwd);
+    const sessionRow = task.session_key ? ledger.getSession(task.driver, cwdKey, task.session_key) : null;
     if (sessionRow?.native_session_id && typeof driver.inspectBState === "function") {
       const sync = await syncBSettingsIfChanged(driver, sessionRow, task.cwd);
       if (sync.bActive) {
@@ -534,6 +585,9 @@ export function createA2AEngine({ config, ledger, logger = console }) {
     }
 
     const preStatus = await captureWorkspaceStatus(task.cwd);
+    if (ledger.getTask(taskId).state === "CANCEL_REQUESTED") {
+      return finalizeTask(taskId, "CANCELED", { error_reason: "canceled_before_turn" });
+    }
     ledger.patchTask(taskId, {
       state: "STARTING",
       started_at: task.started_at || Date.now(),
@@ -552,13 +606,16 @@ export function createA2AEngine({ config, ledger, logger = console }) {
           approvalPolicy: task.approval_policy,
         },
       });
+      if (ledger.getTask(taskId).state === "CANCEL_REQUESTED") {
+        return finalizeTask(taskId, "CANCELED", { error_reason: "canceled_before_turn" });
+      }
       const nativeSessionId = ensured.nativeSessionId;
       const now = Date.now();
       if (task.session_key) {
-        const prev = ledger.getSession(task.driver, task.workspace_key, task.session_key);
+        const prev = ledger.getSession(task.driver, cwdKey, task.session_key);
         ledger.upsertSession({
           driver: task.driver,
-          workspace_key: task.workspace_key,
+          workspace_key: cwdKey,
           session_key: task.session_key,
           cwd: task.cwd,
           native_session_id: nativeSessionId,
@@ -593,7 +650,10 @@ export function createA2AEngine({ config, ledger, logger = console }) {
       });
 
       const cur = ledger.getTask(taskId);
-      if (cur && !isTerminalState(cur.state) && cur.state === "STARTING") {
+      if (cur?.state === "CANCEL_REQUESTED" && started.nativeTurnId && !cur.active_turn_id) {
+        ledger.patchTask(taskId, { active_turn_id: started.nativeTurnId });
+        await driver.interruptTurn({ taskId, nativeSessionId, nativeTurnId: started.nativeTurnId });
+      } else if (cur?.state === "STARTING") {
         ledger.patchTask(taskId, { state: "WORKING", active_turn_id: started.nativeTurnId || "" });
       }
       return ledger.getTask(taskId);
@@ -607,7 +667,35 @@ export function createA2AEngine({ config, ledger, logger = console }) {
       for (const q of ledger.listQueuedTasks()) {
         if (ledger.countActiveWriters(q.task_id) >= config.maxActiveWriters) break;
         if (ledger.findActiveTaskForWorkspace(q.workspace_key, q.task_id)) continue;
-        await startTaskInternal(q.task_id);
+        try {
+          await getDriver(q.driver).checkDispatch?.({ model: q.model });
+        } catch (err) {
+          if (err.code !== "quota_exhausted") {
+            await finalizeTask(q.task_id, "FAILED", { error_reason: String(err.message || err) });
+            continue;
+          }
+          ledger.patchTask(q.task_id, { error_reason: "quota_exhausted" });
+          wakeTask(q.task_id);
+          quotaRetry ??= setTimeout(() => {
+            quotaRetry = undefined;
+            void pumpQueue().catch((error) => logger.warn?.(error));
+          }, 60_000).unref();
+          continue;
+        }
+        const claimed = ledger.transaction(() => {
+          if (ledger.getTask(q.task_id)?.state !== "QUEUED" ||
+              ledger.countActiveWriters(q.task_id) >= config.maxActiveWriters ||
+              ledger.findActiveTaskForWorkspace(q.workspace_key, q.task_id)) return false;
+          ledger.patchTask(q.task_id, { state: "STARTING", error_reason: "" });
+          return true;
+        });
+        if (claimed) {
+          try {
+            await startTaskInternal(q.task_id);
+          } catch (err) {
+            await finalizeTask(q.task_id, "FAILED", { error_reason: String(err.message || err) });
+          }
+        }
       }
     });
   }
@@ -620,7 +708,7 @@ export function createA2AEngine({ config, ledger, logger = console }) {
       for (const [name, driver] of drivers.entries()) {
         try {
           const health = await driver.health();
-          if (health?.ok) {
+          if (health?.ok && health.authOk !== false) {
             driverCards[name] = {
               ...health,
               capabilities: driver.capabilities,
@@ -646,9 +734,9 @@ export function createA2AEngine({ config, ledger, logger = console }) {
     async sessionInspect(params = {}) {
       const driverName = String(params.driver || "codex");
       const driver = getDriver(driverName);
-      const { cwd, workspaceKey } = validateWorkspaceCwd(params.cwd);
+      const { cwd, cwdKey } = validateWorkspaceCwd(params.cwd);
       const sessionKey = String(params.session_key || "").trim();
-      let sessionRow = sessionKey ? ledger.getSession(driverName, workspaceKey, sessionKey) : null;
+      let sessionRow = sessionKey ? ledger.getSession(driverName, cwdKey, sessionKey) : null;
       let bChanged = false;
       let bActive = false;
       let bState = null;
@@ -681,7 +769,7 @@ export function createA2AEngine({ config, ledger, logger = console }) {
     async sessionConfigure(params = {}) {
       const driverName = String(params.driver || "codex");
       getDriver(driverName);
-      const { cwd, workspaceKey } = validateWorkspaceCwd(params.cwd);
+      const { cwd, cwdKey, workspaceKey } = validateWorkspaceCwd(params.cwd);
       const sessionKey = String(params.session_key || "").trim();
       if (!sessionKey) throw new A2AError("invalid_request", "session_key is required");
 
@@ -690,11 +778,11 @@ export function createA2AEngine({ config, ledger, logger = console }) {
         throw new A2AError("invalid_request", "both model and effort are required");
       }
 
-      const existing = ledger.getSession(driverName, workspaceKey, sessionKey);
+      const existing = ledger.getSession(driverName, cwdKey, sessionKey);
       const now = Date.now();
       const saved = ledger.upsertSession({
         driver: driverName,
-        workspace_key: workspaceKey,
+        workspace_key: cwdKey,
         session_key: sessionKey,
         cwd,
         native_session_id: existing?.native_session_id || "",
@@ -713,6 +801,7 @@ export function createA2AEngine({ config, ledger, logger = console }) {
       });
 
       const activeTask = ledger.findActiveTaskForSession(driverName, workspaceKey, sessionKey);
+      const sameCwdActive = activeTask && validateWorkspaceCwd(activeTask.cwd).cwdKey === cwdKey ? activeTask : null;
       return {
         driver: driverName,
         cwd,
@@ -720,8 +809,8 @@ export function createA2AEngine({ config, ledger, logger = console }) {
         configured_model: saved.configured_model,
         configured_effort: saved.configured_effort,
         confirmed_by_user: Boolean(saved.confirmed_by_user),
-        applies_from: activeTask ? "next_turn" : "immediate",
-        active_task_id: activeTask?.task_id || null,
+        applies_from: sameCwdActive ? "next_turn" : "immediate",
+        active_task_id: sameCwdActive?.task_id || null,
       };
     },
 
@@ -737,12 +826,17 @@ export function createA2AEngine({ config, ledger, logger = console }) {
       if (idempotencyKey.length < 8 || idempotencyKey.length > 128) {
         throw new A2AError("invalid_request", "idempotency_key must be 8..128 chars");
       }
-      const { cwd, workspaceKey } = validateWorkspaceCwd(params.cwd);
-      const policy = validateDriverPolicy(config, driverName, params);
+      const { cwd, cwdKey, workspaceKey } = validateWorkspaceCwd(params.cwd);
+      const options = params.options ?? {};
+      if (!options || typeof options !== "object" || Array.isArray(options) ||
+          Object.keys(options).some((key) => !["model", "effort"].includes(key))) {
+        throw new A2AError("invalid_request", "task options must contain only model and effort");
+      }
+      const policy = validateDriverPolicy(config, driverName, { ...options, ...params });
 
       const digest = canonicalDigest({
         driver: driverName,
-        workspaceKey,
+        workspaceKey: cwdKey,
         sessionKey,
         instruction,
         context,
@@ -767,8 +861,8 @@ export function createA2AEngine({ config, ledger, logger = console }) {
         };
       }
 
-      let sessionRow = sessionKey ? ledger.getSession(driverName, workspaceKey, sessionKey) : null;
-      if (sessionRow) {
+      let sessionRow = sessionKey ? ledger.getSession(driverName, cwdKey, sessionKey) : null;
+      if (sessionRow && !ledger.findActiveTaskForSession(driverName, workspaceKey, sessionKey)) {
         const sync = await syncBSettingsIfChanged(driver, sessionRow, cwd);
         if (sync.bActive) {
           throw new A2AError(
@@ -793,13 +887,11 @@ export function createA2AEngine({ config, ledger, logger = console }) {
 
       const taskId = crypto.randomUUID();
       const now = Date.now();
-      const shouldQueue =
-        ledger.countActiveWriters(taskId) >= config.maxActiveWriters ||
-        Boolean(ledger.findActiveTaskForWorkspace(workspaceKey, taskId));
+      const shouldQueue = Boolean(ledger.findActiveTaskForWorkspace(workspaceKey, taskId));
 
-      ledger.transaction(() => {
+      const duplicate = ledger.transaction(() => {
         const doubleCheck = ledger.getSubmission(idempotencyKey);
-        if (doubleCheck) throw new A2AError("idempotency_conflict", "concurrent duplicate idempotency_key");
+        if (doubleCheck) return doubleCheck;
         ledger.insertTask({
           task_id: taskId,
           driver: driverName,
@@ -813,7 +905,7 @@ export function createA2AEngine({ config, ledger, logger = console }) {
           effort: resolvedEffort || config.codex.defaultEffort,
           sandbox: policy.sandbox,
           approval_policy: policy.approvalPolicy,
-          state: shouldQueue ? "QUEUED" : "PENDING",
+          state: "QUEUED",
           created_at: now,
           updated_at: now,
         });
@@ -821,7 +913,14 @@ export function createA2AEngine({ config, ledger, logger = console }) {
         ledger.appendEvent(taskId, "task/created", { queued: shouldQueue, model: resolvedModel, effort: resolvedEffort });
       });
 
-      if (shouldQueue) {
+      if (duplicate) {
+        if (duplicate.digest !== digest) throw new A2AError("idempotency_conflict", "concurrent key has a different payload");
+        return { ...formatTaskSnapshot(ledger.getTask(duplicate.task_id)), duplicate: true, digest_match: true };
+      }
+      if (!shouldQueue) await pumpQueue();
+      else void pumpQueue().catch((err) => logger.warn?.(err));
+      const started = ledger.getTask(taskId);
+      if (started.state === "QUEUED") {
         const blocker = ledger.findActiveTaskForWorkspace(workspaceKey, taskId);
         return {
           ...formatTaskSnapshot(ledger.getTask(taskId)),
@@ -830,7 +929,6 @@ export function createA2AEngine({ config, ledger, logger = console }) {
         };
       }
 
-      const started = await withStartGate(() => startTaskInternal(taskId));
       return formatTaskSnapshot(started);
     },
 
@@ -849,6 +947,7 @@ export function createA2AEngine({ config, ledger, logger = console }) {
         if (prevSteer.digest !== digest) {
           throw new A2AError("idempotency_conflict", "steer idempotency_key reused with different payload");
         }
+        if (!prevSteer.ack_json) throw new A2AError("steer_delivery_unknown", "steer was already submitted");
         return { ...JSON.parse(prevSteer.ack_json), duplicate: true };
       }
 
@@ -868,6 +967,14 @@ export function createA2AEngine({ config, ledger, logger = console }) {
       }
 
       const driver = getDriver(task.driver);
+      ledger.putSteer({
+        idempotency_key: idempotencyKey,
+        task_id: taskId,
+        expected_turn_id: expectedTurnId,
+        digest,
+        ack_json: "",
+        created_at: Date.now(),
+      });
       const res = await driver.steerTurn({
         taskId,
         nativeSessionId: task.native_session_id,
@@ -880,14 +987,7 @@ export function createA2AEngine({ config, ledger, logger = console }) {
         accepted: Boolean(res?.accepted),
         note: "steer input accepted into active turn; does not switch model, effort, or sandbox",
       };
-      ledger.putSteer({
-        idempotency_key: idempotencyKey,
-        task_id: taskId,
-        expected_turn_id: expectedTurnId,
-        digest,
-        ack_json: JSON.stringify(ack),
-        created_at: Date.now(),
-      });
+      ledger.setSteerAck(idempotencyKey, ack);
       ledger.appendEvent(taskId, "turn/steered", { expected_turn_id: expectedTurnId });
       return ack;
     },
@@ -905,19 +1005,20 @@ export function createA2AEngine({ config, ledger, logger = console }) {
       const initial = ledger.getTask(taskId);
       if (!initial) throw new A2AError("task_not_found", taskId);
 
-      const initialAskCount = ledger.listOpenAsks(taskId).length;
+      const initialAskIds = new Set(ledger.listOpenAsks(taskId).map((ask) => ask.ask_id));
       const deadline = Date.now() + waitMs;
       for (;;) {
         const cur = ledger.getTask(taskId);
         const curAsks = ledger.listOpenAsks(taskId);
+        const hasNewAsk = curAsks.some((ask) => !initialAskIds.has(ask.ask_id));
         if (
           isTerminalState(cur.state) ||
           cur.state === "INPUT_REQUIRED" ||
-          curAsks.length > initialAskCount ||
+          hasNewAsk ||
           Date.now() >= deadline
         ) {
           const snap = formatTaskSnapshot(cur);
-          if (!snap.terminal && snap.state !== "INPUT_REQUIRED" && curAsks.length <= initialAskCount) {
+          if (!snap.terminal && snap.state !== "INPUT_REQUIRED" && !hasNewAsk) {
             snap.wait_expired = true;
           }
           return snap;
@@ -945,13 +1046,17 @@ export function createA2AEngine({ config, ledger, logger = console }) {
         }
         throw new A2AError("ask_conflict", `ask ${askId} was already answered with a different payload`);
       }
+      if (ask.status === "SENDING") {
+        const code = ask.reply_digest === replyDigest ? "ask_delivery_unknown" : "ask_conflict";
+        throw new A2AError(code, "a reply was already submitted");
+      }
       if (ask.status !== "OPEN") {
         throw new A2AError("ask_stale", `ask ${askId} is no longer open (status=${ask.status})`);
       }
 
       const task = ledger.getTask(taskId);
       if (!task) throw new A2AError("task_not_found", taskId);
-      if (isTerminalState(task.state) || task.state === "CANCEL_REQUESTED") {
+      if (isTerminalState(task.state) || task.state === "CANCEL_REQUESTED" || finalizing.has(taskId)) {
         clearLiveAskHandle(askId);
         ledger.resolveAsk(askId, { status: "STALE" });
         throw new A2AError("ask_stale", `cannot reply while task is ${task.state}`);
@@ -965,72 +1070,99 @@ export function createA2AEngine({ config, ledger, logger = console }) {
           ledger.resolveAsk(askId, { status: "STALE" });
           throw new A2AError("ask_stale", `live ask ${askId} connection is no longer active`);
         }
-        await driver.resolvePendingRequest({
-          taskId,
-          requestRef: handle.requestRef,
-          kind: ask.kind,
-          reply: typedReply,
-        });
+        ledger.resolveAsk(askId, { status: "SENDING", reply_digest: replyDigest });
+        try {
+          await driver.resolvePendingRequest({
+            taskId,
+            requestRef: handle.requestRef,
+            kind: ask.kind,
+            reply: typedReply,
+          });
+        } catch (err) {
+          refreshInputState(taskId);
+          throw new A2AError("ask_delivery_unknown", String(err.message || err));
+        }
         const ack = { task_id: taskId, ask_id: askId, kind: ask.kind, accepted: true, resumed: "same_turn" };
         ledger.resolveAsk(askId, {
           status: "ANSWERED",
           reply_digest: replyDigest,
           reply_ack_json: JSON.stringify(ack),
         });
-        if (ask.is_blocking && task.state === "INPUT_REQUIRED") {
-          ledger.patchTask(taskId, { state: "WORKING" });
-        }
+        refreshInputState(taskId);
         ledger.appendEvent(taskId, "ask/answered", { ask_id: askId, kind: ask.kind, live: true });
         wakeTask(taskId);
         return ack;
       }
 
       // Turn-end synthetic ask (live: false) -> resume same threadId with new turn
-      const ensured = await driver.ensureSession({
-        sessionKey: task.session_key,
-        existingSessionId: task.native_session_id,
-        cwd: task.cwd,
-        options: {
-          model: task.model,
-          effort: task.effort,
-          sandbox: task.sandbox,
-          approvalPolicy: task.approval_policy,
-        },
-      });
-      const ack = { task_id: taskId, ask_id: askId, kind: ask.kind, accepted: true, resumed: "next_turn" };
-      ledger.resolveAsk(askId, {
-        status: "ANSWERED",
-        reply_digest: replyDigest,
-        reply_ack_json: JSON.stringify(ack),
-      });
-      ledger.patchTask(taskId, { state: "WORKING", native_session_id: ensured.nativeSessionId });
-      ledger.appendEvent(taskId, "ask/answered", { ask_id: askId, kind: ask.kind, live: false });
+      ledger.resolveAsk(askId, { status: "SENDING", reply_digest: replyDigest });
+      ledger.patchTask(taskId, { state: "STARTING" });
+      try {
+        const ensured = await driver.ensureSession({
+          sessionKey: task.session_key,
+          existingSessionId: task.native_session_id,
+          cwd: task.cwd,
+          options: {
+            model: task.model,
+            effort: task.effort,
+            sandbox: task.sandbox,
+            approvalPolicy: task.approval_policy,
+          },
+        });
+        const ack = { task_id: taskId, ask_id: askId, kind: ask.kind, accepted: true, resumed: "next_turn" };
+        if (ensured.nativeSessionId !== task.native_session_id) {
+          throw new A2AError("thread_mismatch", "cannot resume the original Codex thread");
+        }
+        if (ledger.getTask(taskId).state === "CANCEL_REQUESTED") {
+          await finalizeTask(taskId, "CANCELED", { error_reason: "canceled_before_turn" });
+          throw new A2AError("ask_stale", "task canceled before follow-up turn");
+        }
+        const started = await driver.startTurn({
+          taskId,
+          nativeSessionId: ensured.nativeSessionId,
+          instruction: `Coordinator/user reply to your pending questions:\n${typedReply.text}`,
+          context: "",
+          cwd: task.cwd,
+          options: {
+            model: task.model,
+            effort: task.effort,
+            sandbox: task.sandbox,
+            approvalPolicy: task.approval_policy,
+          },
+          emit: makeDriverEmitter(taskId, driver),
+        });
+        const cur = ledger.getTask(taskId);
+        if (cur.state === "CANCEL_REQUESTED" && started.nativeTurnId && !cur.active_turn_id) {
+          ledger.patchTask(taskId, { active_turn_id: started.nativeTurnId });
+          await driver.interruptTurn({ taskId, nativeSessionId: ensured.nativeSessionId, nativeTurnId: started.nativeTurnId });
+        } else if (cur.state === "STARTING") {
+          ledger.patchTask(taskId, { state: "WORKING", active_turn_id: started.nativeTurnId || "" });
+        }
+        ledger.resolveAsk(askId, {
+          status: "ANSWERED",
+          reply_digest: replyDigest,
+          reply_ack_json: JSON.stringify(ack),
+        });
+        ledger.appendEvent(taskId, "ask/answered", { ask_id: askId, kind: ask.kind, live: false });
 
-      const started = await driver.startTurn({
-        taskId,
-        nativeSessionId: ensured.nativeSessionId,
-        instruction: `Coordinator/user reply to your pending questions:\n${typedReply.text}`,
-        context: "",
-        cwd: task.cwd,
-        options: {
-          model: task.model,
-          effort: task.effort,
-          sandbox: task.sandbox,
-          approvalPolicy: task.approval_policy,
-        },
-        emit: makeDriverEmitter(taskId, driver),
-      });
-      ledger.patchTask(taskId, { active_turn_id: started.nativeTurnId || "" });
-      wakeTask(taskId);
-      return ack;
+        wakeTask(taskId);
+        return ack;
+      } catch (err) {
+        await finalizeTask(taskId, "FAILED", { error_reason: String(err.message || err) });
+        throw err;
+      }
     },
 
     async taskCancel(params = {}) {
       const taskId = String(params.task_id ?? "").trim();
       const task = ledger.getTask(taskId);
       if (!task) throw new A2AError("task_not_found", taskId);
-      if (isTerminalState(task.state)) {
-        return { task_id: taskId, state: task.state, cancel: "already_terminal" };
+      if (isTerminalState(task.state) || finalizing.has(taskId)) {
+        return { task_id: taskId, state: task.state, cancel: finalizing.has(taskId) ? "settling" : "already_terminal" };
+      }
+      if (task.state === "INPUT_REQUIRED" && !task.active_turn_id) {
+        await finalizeTask(taskId, "CANCELED", { error_reason: "canceled_while_waiting_for_input" });
+        return { task_id: taskId, state: "CANCELED", cancel_accepted: true };
       }
       if (task.state === "QUEUED") {
         await finalizeTask(taskId, "CANCELED", { error_reason: "canceled_from_queue" });
@@ -1043,6 +1175,9 @@ export function createA2AEngine({ config, ledger, logger = console }) {
       wakeTask(taskId);
 
       const driver = getDriver(task.driver);
+      if (!task.active_turn_id && task.state === "STARTING") {
+        return { task_id: taskId, state: "CANCEL_REQUESTED", cancel_accepted: true };
+      }
       const res = await driver.interruptTurn({
         taskId,
         nativeSessionId: task.native_session_id,
@@ -1077,6 +1212,15 @@ export function createA2AEngine({ config, ledger, logger = console }) {
     async reconcileOnBoot() {
       let reconciled = 0;
       for (const task of ledger.listNonTerminalTasks()) {
+        try {
+          const { workspaceKey } = validateWorkspaceCwd(task.cwd);
+          if (workspaceKey !== task.workspace_key) ledger.patchTask(task.task_id, { workspace_key: workspaceKey });
+        } catch (err) {
+          closeOpenAsksForTask(task.task_id, "STALE");
+          ledger.patchTask(task.task_id, { state: "FAILED", active_turn_id: "", terminal_at: Date.now(), error_reason: String(err.message || err) });
+          reconciled++;
+          continue;
+        }
         if (task.state === "QUEUED") continue;
         // Turn-end INPUT_REQUIRED (live: false) survives daemon restarts cleanly
         const openAsks = ledger.listOpenAsks(task.task_id);
@@ -1087,6 +1231,15 @@ export function createA2AEngine({ config, ledger, logger = console }) {
           ledger.resolveAsk(a.ask_id, { status: "STALE" });
         }
         const postStatus = await captureWorkspaceStatus(task.cwd);
+        let observedTurn = null;
+        try {
+          const driver = getDriver(task.driver);
+          observedTurn = await driver.inspectTurn?.({
+            nativeSessionId: task.native_session_id, nativeTurnId: task.active_turn_id,
+          }) ?? null;
+        } catch (error) {
+          logger.warn?.(String(error.message || error));
+        }
         ledger.patchTask(task.task_id, {
           state: "FAILED",
           active_turn_id: "",
@@ -1094,7 +1247,7 @@ export function createA2AEngine({ config, ledger, logger = console }) {
           terminal_at: Date.now(),
           post_status_json: JSON.stringify(postStatus),
         });
-        ledger.appendEvent(task.task_id, "task/reconciled_failed", { reason: "daemon_restarted" });
+        ledger.appendEvent(task.task_id, "task/reconciled_failed", { reason: "daemon_restarted", observed_turn: observedTurn });
         reconciled++;
       }
       await pumpQueue();
@@ -1102,6 +1255,7 @@ export function createA2AEngine({ config, ledger, logger = console }) {
     },
 
     async shutdown() {
+      clearTimeout(quotaRetry);
       for (const askId of [...liveAsks.keys()]) {
         clearLiveAskHandle(askId);
       }
