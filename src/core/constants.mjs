@@ -30,7 +30,7 @@ export const ASK_KINDS = new Set([
 
 export const DEFAULT_MAX_WAIT_MS = 45_000;
 export const DEFAULT_ANSWERER_TIMEOUT_MS = 900_000;
-export const DEFAULT_MAX_ACTIVE_WRITERS = 1;
+export const DEFAULT_MAX_ACTIVE_WRITERS = 4;
 export const DEFAULT_RPC_TIMEOUT_MS = 60_000;
 
 export function isTerminalState(state) {

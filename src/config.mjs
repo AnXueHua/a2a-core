@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { DEFAULT_MAX_ACTIVE_WRITERS } from "./core/constants.mjs";
 
 const SRC_DIR = path.dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = path.resolve(SRC_DIR, "..");
@@ -55,7 +56,7 @@ export function loadConfig(overrides = {}) {
     portFile: path.resolve(expandHome(overrides.portFile || process.env.A2A_PORT_FILE || fileCfg.portFile || path.join(dataDir, "a2a-port.txt"))),
     tokenFile: path.resolve(expandHome(overrides.tokenFile || process.env.A2A_TOKEN_FILE || fileCfg.tokenFile || path.join(dataDir, "token.txt"))),
     answererTimeoutMs: Math.max(1000, Number(overrides.answererTimeoutMs ?? process.env.A2A_ANSWERER_TIMEOUT_MS ?? fileCfg.answererTimeoutMs ?? 900_000)),
-    maxActiveWriters: Math.max(1, Number(overrides.maxActiveWriters ?? process.env.A2A_MAX_ACTIVE_WRITERS ?? fileCfg.maxActiveWriters ?? 1)),
+    maxActiveWriters: Math.max(1, Number(overrides.maxActiveWriters ?? process.env.A2A_MAX_ACTIVE_WRITERS ?? fileCfg.maxActiveWriters ?? DEFAULT_MAX_ACTIVE_WRITERS)),
     requireSessionConfig: overrides.requireSessionConfig ?? fileCfg.requireSessionConfig ?? true,
     codex: {
       ...(fileCfg.codex || {}),

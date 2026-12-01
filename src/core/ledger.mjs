@@ -245,7 +245,7 @@ export function openLedger(dbPath) {
     countActiveWriters(excludeTaskId = "") {
       const row = db
         .prepare(
-          "SELECT COUNT(*) AS cnt FROM tasks WHERE state IN ('STARTING', 'WORKING', 'INPUT_REQUIRED', 'CANCEL_REQUESTED') AND task_id != ?",
+          "SELECT COUNT(*) AS cnt FROM tasks WHERE state IN ('STARTING', 'WORKING', 'CANCEL_REQUESTED') AND task_id != ?",
         )
         .get(excludeTaskId);
       return Number(row?.cnt ?? 0);

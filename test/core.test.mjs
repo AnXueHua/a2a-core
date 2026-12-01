@@ -930,3 +930,41 @@ test("DSH leader emits a reusable overlay bound to the selected profile", async 
   assert.equal(overlay[0].insert[0].config.env.A2A_CONFIG_FILE, configPath);
   assert.equal((await installLeader(request)).changed, false);
 });
+
+test("15. INPUT_REQUIRED in one workspace does not block tasks in another workspace", async () => {
+  const { engine, repoA, repoB, cleanup } = makeTempSetup();
+  const driver = createFakeDriver("codex", {
+    async onTurn({ instruction, emit }) {
+      const outcome = instruction === "pause-A" ? "needs_input" : "done";
+      const questions = outcome === "needs_input" ? [{ id: "q1", question: "Continue?" }] : [];
+      await emit({
+        type: "turn.completed",
+        status: "completed",
+        lastMessage: JSON.stringify({ outcome, summary: instruction, questions, test_runs: [] }),
+      });
+    },
+  });
+  engine.registerDriver(driver);
+  try {
+    const tA = await engine.taskSend({ cwd: repoA, session_key: "sA", model: "gpt-6.2-sol", effort: "low", instruction: "pause-A", idempotency_key: "key-iso-a1" });
+    const wA = await engine.taskWait({ task_id: tA.task_id, wait_ms: 1000 });
+    assert.equal(wA.state, "INPUT_REQUIRED");
+
+    // Different workspace/conversation runs immediately without waiting on repoA's INPUT_REQUIRED
+    const tB = await engine.taskSend({ cwd: repoB, session_key: "sB", model: "gpt-6.2-sol", effort: "low", instruction: "run-B", idempotency_key: "key-iso-b1" });
+    const wB = await engine.taskWait({ task_id: tB.task_id, wait_ms: 1000 });
+    assert.equal(wB.state, "COMPLETED");
+
+    // Same workspace still queues behind repoA's INPUT_REQUIRED task
+    const tA2 = await engine.taskSend({ cwd: repoA, session_key: "sA", model: "gpt-6.2-sol", effort: "low", instruction: "run-A2", idempotency_key: "key-iso-a2" });
+    assert.equal(tA2.state, "QUEUED");
+    assert.equal(tA2.behind_task_id, tA.task_id);
+
+    // Clearing the blocked task unblocks the queued task in repoA
+    assert.equal((await engine.taskCancel({ task_id: tA.task_id })).state, "CANCELED");
+    assert.equal((await engine.taskWait({ task_id: tA2.task_id, wait_ms: 1000 })).state, "COMPLETED");
+  } finally {
+    await engine.shutdown();
+    cleanup();
+  }
+});
