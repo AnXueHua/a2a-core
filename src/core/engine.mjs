@@ -735,6 +735,7 @@ export function createA2AEngine({ config, ledger, logger = console }) {
           max_wait_ms: DEFAULT_MAX_WAIT_MS,
           answerer_timeout_ms: config.answererTimeoutMs,
           max_active_writers: config.maxActiveWriters,
+          audit_effective_config: Boolean(config.auditEffectiveConfig),
         },
         default_driver: config.defaultDriver || "codex",
         drivers: driverCards,

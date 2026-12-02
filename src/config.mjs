@@ -16,6 +16,14 @@ function expandHome(p) {
   return p;
 }
 
+function parseOptionalBool(value) {
+  if (value === undefined || value === null || value === "") return undefined;
+  const s = String(value).trim().toLowerCase();
+  if (["1", "true", "yes", "on"].includes(s)) return true;
+  if (["0", "false", "no", "off"].includes(s)) return false;
+  return undefined;
+}
+
 export function loadConfig(overrides = {}) {
   const configPath = process.env.A2A_CONFIG_FILE || path.join(REPO_ROOT, "a2a.config.json");
   let fileCfg = {};
@@ -43,6 +51,13 @@ export function loadConfig(overrides = {}) {
   const defaultDriver = overrides.defaultDriver ?? fileCfg.defaultDriver ?? workerDrivers[0];
   if (!workerDrivers.includes(defaultDriver)) throw new Error("defaultDriver must be enabled in workerDrivers");
 
+  const auditEffectiveConfig =
+    overrides.auditEffectiveConfig ??
+    parseOptionalBool(process.env.A2A_AUDIT_EFFECTIVE_CONFIG) ??
+    fileCfg.auditEffectiveConfig ??
+    fileCfg.codex?.auditEffectiveConfig ??
+    true;
+
   return {
     workerDrivers,
     defaultDriver,
@@ -58,8 +73,10 @@ export function loadConfig(overrides = {}) {
     answererTimeoutMs: Math.max(1000, Number(overrides.answererTimeoutMs ?? process.env.A2A_ANSWERER_TIMEOUT_MS ?? fileCfg.answererTimeoutMs ?? 900_000)),
     maxActiveWriters: Math.max(1, Number(overrides.maxActiveWriters ?? process.env.A2A_MAX_ACTIVE_WRITERS ?? fileCfg.maxActiveWriters ?? DEFAULT_MAX_ACTIVE_WRITERS)),
     requireSessionConfig: overrides.requireSessionConfig ?? fileCfg.requireSessionConfig ?? true,
+    auditEffectiveConfig,
     codex: {
       ...(fileCfg.codex || {}),
+      auditEffectiveConfig,
       bin: overrides.codexBin || process.env.A2A_CODEX_BIN || fileCfg.codex?.bin || "",
       home: codexHome,
       sandbox: overrides.codexSandbox || fileCfg.codex?.sandbox || "workspace-write",

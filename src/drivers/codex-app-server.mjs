@@ -125,6 +125,43 @@ function toSandboxPolicy(sandbox, cwd) {
   };
 }
 
+export function auditEffectiveThreadSettings(codexCfg, requestedCwd, res, sandbox, approvalPolicy) {
+  const sources = Array.isArray(res?.instructionSources) ? res.instructionSources : [];
+  if (codexCfg?.auditEffectiveConfig === false) {
+    return {
+      audited: false,
+      cwd: String(res?.cwd || requestedCwd),
+      sandbox: res?.sandbox || null,
+      approvalPolicy: res?.approvalPolicy || null,
+      approvalsReviewer: res?.approvalsReviewer || null,
+      instructionSources: sources,
+    };
+  }
+
+  const actualCwd = String(res?.cwd || "");
+  if (!actualCwd || normalizePathKey(actualCwd) !== normalizePathKey(requestedCwd)) {
+    throw new A2AError("effective_config_mismatch", "Codex worker returned a different or missing working directory");
+  }
+  const effectiveSandbox = res?.sandbox;
+  const expectedType = sandbox === "read-only" ? "readOnly" : "workspaceWrite";
+  const unexpectedRoots = (effectiveSandbox?.writableRoots || []).some(
+    (root) => normalizePathKey(root) !== normalizePathKey(requestedCwd),
+  );
+  if (effectiveSandbox?.type !== expectedType || effectiveSandbox.networkAccess !== false || unexpectedRoots
+    || res.approvalPolicy !== approvalPolicy || res.approvalsReviewer !== codexCfg.approvalsReviewer) {
+    throw new A2AError("effective_config_mismatch", "Codex worker sandbox or approval settings differ from the configured policy");
+  }
+
+  return {
+    audited: true,
+    cwd: actualCwd,
+    sandbox: effectiveSandbox,
+    approvalPolicy: res.approvalPolicy,
+    approvalsReviewer: res.approvalsReviewer,
+    instructionSources: sources,
+  };
+}
+
 export function createCodexAppServerDriver({ config, logger = console }) {
   const codexCfg = config.codex;
   let proc = null;
@@ -622,21 +659,16 @@ export function createCodexAppServerDriver({ config, logger = console }) {
   }
 
   async function auditEffectiveConfig(requestedCwd, res, threadId, sandbox, approvalPolicy) {
-    const actualCwd = String(res?.cwd || "");
-    if (!actualCwd || normalizePathKey(actualCwd) !== normalizePathKey(requestedCwd)) {
-      throw new A2AError("effective_config_mismatch", "Codex worker returned a different or missing working directory");
-    }
-    const effectiveSandbox = res?.sandbox;
-    const expectedType = sandbox === "read-only" ? "readOnly" : "workspaceWrite";
-    const unexpectedRoots = (effectiveSandbox?.writableRoots || []).some(
-      (root) => normalizePathKey(root) !== normalizePathKey(requestedCwd),
-    );
-    if (effectiveSandbox?.type !== expectedType || effectiveSandbox.networkAccess !== false || unexpectedRoots
-      || res.approvalPolicy !== approvalPolicy || res.approvalsReviewer !== codexCfg.approvalsReviewer) {
-      throw new A2AError("effective_config_mismatch", "Codex worker sandbox or approval settings differ from the configured policy");
+    const base = auditEffectiveThreadSettings(codexCfg, requestedCwd, res, sandbox, approvalPolicy);
+    if (!base.audited) {
+      return {
+        model: res?.model || null,
+        effort: res?.reasoningEffort || null,
+        ...base,
+        warnings: threadWarnings.get(threadId) || [],
+      };
     }
 
-    const sources = Array.isArray(res.instructionSources) ? res.instructionSources : [];
     const disabledServers = new Set(["dsh_a2a", "a2a-core", ...(codexCfg.disabledMcpServers || [])].map((name) => name.toLowerCase()));
     const servers = [];
     let cursor = null;
@@ -665,11 +697,7 @@ export function createCodexAppServerDriver({ config, logger = console }) {
     return {
       model: res.model || null,
       effort: res.reasoningEffort || null,
-      cwd: actualCwd,
-      sandbox: effectiveSandbox,
-      approvalPolicy: res.approvalPolicy,
-      approvalsReviewer: res.approvalsReviewer,
-      instructionSources: sources,
+      ...base,
       mcpServers: servers,
       warnings: threadWarnings.get(threadId) || [],
     };

@@ -23,6 +23,7 @@
 | `answererTimeoutMs` | `A2A_ANSWERER_TIMEOUT_MS` | `900000` | Max wait for `INPUT_REQUIRED` before failing closed (`decline` for approvals; explicit unresolved error note for clarifications). |
 | `maxActiveWriters` | `A2A_MAX_ACTIVE_WRITERS` | `4` | Global concurrent active writer cap. |
 | `requireSessionConfig` | — | `true` | Require `a2a_session(configure)` (or explicit `model` + `effort`) before `a2a_task_send`. |
+| `auditEffectiveConfig` | `A2A_AUDIT_EFFECTIVE_CONFIG` | `true` | Enforce strict sandbox/approval/hooks/policy checks on worker sessions (`false` for unaudited mode via `--no-audit`). |
 
 ### `codex` Driver Settings (`a2a.config.json` → `"codex": { ... }`)
 

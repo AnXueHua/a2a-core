@@ -10,7 +10,8 @@ import { loadConfig } from "../src/config.mjs";
 import { installLeader } from "../src/install-leader.mjs";
 import { loadWorkerDriver, WORKER_NAMES } from "../src/drivers/registry.mjs";
 import { createA2AEngine } from "../src/core/engine.mjs";
-import { validateWorkspaceCwd } from "../src/core/policy.mjs";
+import { validateDriverPolicy, validateWorkspaceCwd } from "../src/core/policy.mjs";
+import { auditEffectiveThreadSettings } from "../src/drivers/codex-app-server.mjs";
 import { captureWorkspaceStatus, diffWorkspaceSnapshots } from "../src/core/workspace.mjs";
 import { openLedger } from "../src/core/ledger.mjs";
 import { assertWorkerDriver } from "../src/drivers/driver.mjs";
@@ -967,4 +968,41 @@ test("15. INPUT_REQUIRED in one workspace does not block tasks in another worksp
     await engine.shutdown();
     cleanup();
   }
+});
+
+test("16. Setup --no-audit disables sandbox/approval/policy auditing while --audit enforces it", (t) => {
+  const context = fixture(t);
+  const auditedPlan = JSON.parse(runSetup(context, ["--a", "antigravity", "--b", "codex"]).stdout);
+  assert.equal(auditedPlan.mode, "audited");
+  assert.equal(auditedPlan.auditEffectiveConfig, true);
+
+  const unauditedPlan = JSON.parse(runSetup(context, ["--a", "antigravity", "--b", "codex", "--no-audit"]).stdout);
+  assert.equal(unauditedPlan.mode, "unaudited");
+  assert.equal(unauditedPlan.auditEffectiveConfig, false);
+
+  const strictCfg = loadConfig({ dataDir: context.root, auditEffectiveConfig: true });
+  const relaxedCfg = loadConfig({ dataDir: context.root, auditEffectiveConfig: false });
+
+  assert.throws(
+    () => validateDriverPolicy(strictCfg, "codex", { model: "custom-model", sandbox: "danger-full-access", approval_policy: "never" }),
+    (e) => e.code === "policy_denied",
+  );
+  const relaxedPolicy = validateDriverPolicy(relaxedCfg, "codex", { model: "custom-model", sandbox: "danger-full-access", approval_policy: "never" });
+  assert.equal(relaxedPolicy.model, "custom-model");
+  assert.equal(relaxedPolicy.sandbox, "danger-full-access");
+  assert.equal(relaxedPolicy.approvalPolicy, "never");
+
+  const driftedThreadRes = {
+    cwd: context.workspace,
+    sandbox: { type: "dangerFullAccess", networkAccess: true, writableRoots: [context.root] },
+    approvalPolicy: "never",
+    approvalsReviewer: "guardian_subagent",
+  };
+  assert.throws(
+    () => auditEffectiveThreadSettings(strictCfg.codex, context.workspace, driftedThreadRes, "workspace-write", "on-request"),
+    (e) => e.code === "effective_config_mismatch",
+  );
+  const relaxedThread = auditEffectiveThreadSettings(relaxedCfg.codex, context.workspace, driftedThreadRes, "workspace-write", "on-request");
+  assert.equal(relaxedThread.audited, false);
+  assert.equal(relaxedThread.approvalPolicy, "never");
 });

@@ -7,16 +7,17 @@ import { WORKER_NAMES, loadWorkerDriver } from "./drivers/registry.mjs";
 import { installLeader } from "./install-leader.mjs";
 
 const hosts = ["codex", "antigravity", "claude", "dsh"];
-const usage = "npm run setup -- --a <" + hosts.join("|") + "> --b <" + WORKER_NAMES.join("|") + "> [--workspace PATH] [--check] [--apply]";
+const usage = "npm run setup -- --a <" + hosts.join("|") + "> --b <" + WORKER_NAMES.join("|") + "> [--workspace PATH] [--audit|--no-audit] [--check] [--apply]";
 
 async function main() {
-  const { values } = parseArgs({ options: {
+  const { values } = parseArgs({ allowNegative: true, options: {
     a: { type: "string" },
     b: { type: "string" },
     workspace: { type: "string", default: process.cwd() },
     profile: { type: "string" },
     "worker-bin": { type: "string" },
     "leader-bin": { type: "string" },
+    audit: { type: "boolean" },
     check: { type: "boolean" },
     apply: { type: "boolean" },
     help: { type: "boolean" },
@@ -35,11 +36,13 @@ async function main() {
   const configPath = path.join(profileDir, "a2a.config.json");
   const existing = fs.existsSync(configPath) ? JSON.parse(fs.readFileSync(configPath, "utf8")) : {};
   if (existing.defaultDriver && existing.defaultDriver !== b) throw new Error("Profile already selects a different worker");
+  const auditEffectiveConfig = values.audit ?? existing.auditEffectiveConfig ?? true;
   const selected = {
     ...existing,
     workerDrivers: [b],
     defaultDriver: b,
     dataDir: path.join(profileDir, "runtime"),
+    auditEffectiveConfig,
   };
   if (b === "dsh" && values["worker-bin"]) throw new Error("DSH B-side uses the existing bridge, not a worker binary");
   if (values["worker-bin"]) selected[b] = { ...selected[b], bin: values["worker-bin"] };
@@ -75,7 +78,16 @@ async function main() {
     }
     leader = await installLeader({ ...args, apply: true });
   }
-  console.log(JSON.stringify({ profile, worker: b, configPath, leader, health, applyRequested: Boolean(values.apply) }, null, 2));
+  console.log(JSON.stringify({
+    profile,
+    worker: b,
+    mode: auditEffectiveConfig ? "audited" : "unaudited",
+    auditEffectiveConfig,
+    configPath,
+    leader,
+    health,
+    applyRequested: Boolean(values.apply),
+  }, null, 2));
 }
 
 main().catch((error) => {

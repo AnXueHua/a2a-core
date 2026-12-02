@@ -6,8 +6,9 @@
   "dataDir": "~/.a2a-core",
   "codexHome": "~/.codex",
   "answererTimeoutMs": 900000,
-  "maxActiveWriters": 1,
+  "maxActiveWriters": 4,
   "requireSessionConfig": true,
+  "auditEffectiveConfig": true,
   "codex": {
     "bin": "",
     "sandbox": "workspace-write",

@@ -9,9 +9,11 @@ A2A Core 将负责派单的 **A 端**、持久化任务与反馈的 **中间层*
 ```powershell
 npm run setup -- --a antigravity --b codex --workspace D:\Code\my-project
 npm run setup -- --a antigravity --b codex --workspace D:\Code\my-project --apply
+# 非审查版（跳过会话沙箱/审批/权限与模型白名单校对，避免手动接管同一 B 端会话后拦截 A2A）：
+npm run setup -- --a antigravity --b codex --workspace D:\Code\my-project --no-audit --apply
 ```
 
-第一条预览配置。加 `--check` 可在预览阶段检查 B 端可用性。加 `--apply` 会先检查 B 端，再写入选定配置。A、B 两个参数独立选择 `codex`、`antigravity`、`claude`、`dsh`。支持自定义可执行文件的宿主可使用 `--leader-bin` 或 `--worker-bin` 指定路径。通过 `--profile` 为组合命名，默认名为 `A-B`。配置和运行数据归档于 `~/.a2a-core/profiles/<profile>`。
+第一条预览配置。加 `--check` 可在预览阶段检查 B 端可用性。加 `--apply` 会先检查 B 端，再写入选定配置。安装时可通过 `--audit`（审查版，默认，严格校对沙箱/审批/权限一致性）或 `--no-audit`（非审查版，跳过上述会话权限校对）选择运行模式；也可用环境变量 `A2A_AUDIT_EFFECTIVE_CONFIG=false` 或配置中的 `"auditEffectiveConfig": false` 切换。A、B 两个参数独立选择 `codex`、`antigravity`、`claude`、`dsh`。支持自定义可执行文件的宿主可使用 `--leader-bin` 或 `--worker-bin` 指定路径。通过 `--profile` 为组合命名，默认名为 `A-B`。配置和运行数据归档于 `~/.a2a-core/profiles/<profile>`。
 
 | 宿主 | A 端接入 | B 端前置条件 |
 | --- | --- | --- |

@@ -30,12 +30,12 @@ export function validateWorkspaceCwd(rawCwd) {
 }
 
 export function validateDriverPolicy(config, driverName, requested = {}) {
-  if (driverName !== "codex") {
+  if (driverName !== "codex" || config.auditEffectiveConfig === false) {
     return {
-      model: String(requested.model ?? ""),
-      effort: String(requested.effort ?? ""),
-      sandbox: String(requested.sandbox ?? "workspace-write"),
-      approvalPolicy: String(requested.approval_policy ?? requested.approvalPolicy ?? "on-request"),
+      model: String(requested.model ?? "").trim(),
+      effort: String(requested.effort ?? "").trim(),
+      sandbox: String(requested.sandbox ?? (driverName === "codex" ? config.codex.sandbox : "workspace-write")).trim(),
+      approvalPolicy: String(requested.approval_policy ?? requested.approvalPolicy ?? (driverName === "codex" ? config.codex.approvalPolicy : "on-request")).trim(),
     };
   }
 
