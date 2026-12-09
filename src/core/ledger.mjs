@@ -325,6 +325,23 @@ export function openLedger(dbPath) {
       return db.prepare("SELECT * FROM sessions ORDER BY updated_at DESC LIMIT ?").all(limit);
     },
 
+    // Sessions are keyed by canonical cwd. Tasks serialize by worktree, which can contain several cwds.
+    listSessionsForWorkspace(driver, workspaceKey, taskWorkspaceKey = workspaceKey) {
+      return db.prepare(`
+        SELECT s.session_key, s.native_session_id, s.configured_model, s.configured_effort,
+               s.updated_at, t.task_id AS active_task_id, t.state AS active_task_state
+        FROM sessions s
+        LEFT JOIN tasks t ON t.task_id = (
+          SELECT task_id FROM tasks
+          WHERE driver = s.driver AND workspace_key = ? AND session_key = s.session_key
+            AND state IN ('STARTING', 'WORKING', 'INPUT_REQUIRED', 'CANCEL_REQUESTED')
+          ORDER BY created_at ASC, task_id ASC LIMIT 1
+        )
+        WHERE s.driver = ? AND s.workspace_key = ?
+        ORDER BY s.updated_at DESC, s.session_key ASC
+      `).all(taskWorkspaceKey, driver, workspaceKey);
+    },
+
     insertAsk(ask) {
       db.prepare(`
         INSERT INTO asks (

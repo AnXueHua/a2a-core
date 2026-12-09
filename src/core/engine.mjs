@@ -745,7 +745,7 @@ export function createA2AEngine({ config, ledger, logger = console }) {
     async sessionInspect(params = {}) {
       const driverName = String(params.driver || config.defaultDriver || "codex");
       const driver = getDriver(driverName);
-      const { cwd, cwdKey } = validateWorkspaceCwd(params.cwd);
+      const { cwd, cwdKey, workspaceKey } = validateWorkspaceCwd(params.cwd);
       const sessionKey = String(params.session_key || "").trim();
       let sessionRow = sessionKey ? ledger.getSession(driverName, cwdKey, sessionKey) : null;
       let bChanged = false;
@@ -774,6 +774,7 @@ export function createA2AEngine({ config, ledger, logger = console }) {
         b_changed_externally: bChanged,
         b_thread_active: bActive,
         b_state: bState,
+        workspace_sessions: ledger.listSessionsForWorkspace(driverName, cwdKey, workspaceKey),
       };
     },
 

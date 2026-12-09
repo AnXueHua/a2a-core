@@ -26,6 +26,22 @@ npm run setup -- --a antigravity --b codex --workspace D:\Code\my-project --no-a
 
 安装后，在 A 端重新加载 MCP 并调用 `a2a_card`。返回的 `default_driver` 是该配置选择的 B 端。以卡片实际报告的能力为准，有些 B 端不支持回合内阻塞反问、审批或 steer。Claude 与 Antigravity 的 B 端把反问放到回合结束后，同会话续答。DSH 旧桥的审批信息只支持拒绝与取消。原先的手工安装可以照常使用，未指定 `workerDrivers` 时默认使用 Codex。
 
+### 在 Windows 上与 Codex Desktop 共享连接
+
+```powershell
+npm run setup -- --a antigravity --b codex --workspace D:\Code\my-project --shared-ws
+npm run setup -- --a antigravity --b codex --workspace D:\Code\my-project --shared-ws --apply
+npm run setup -- --a antigravity --b codex --workspace D:\Code\my-project --no-shared-ws --apply
+```
+
+`--shared-ws` 预览用户环境变量和登录计划任务。首次应用时选一个空闲回环端口，也可通过 `--ws-port PORT` 指定。安装器写入该 profile 的 `codex.wsUrl`，通过当前用户的登录计划任务隐藏运行共享 app-server，并在服务就绪后设置 `CODEX_APP_SERVER_WS_URL`。每个 Windows 用户有一个 Desktop 共享端点。更换 profile 或端口前，先用原 profile 执行 `--no-shared-ws --apply`。停用会移除计划任务、停止可确认由它启动的进程，并清理该 profile 的共享端点和对应的用户环境变量。共享选项在预览模式和非 Windows 平台仅显示计划。
+
+启用或停用后，完全退出并重新启动 Codex Desktop，同时重启该 profile 的 A2A daemon 并重新加载 A 端 MCP。用 `a2a_card` 查看 `drivers.codex.transport`。共享模式断连时，当前 A2A 回合会失败，下一次调用会重新连接，必要时通过计划任务启动服务。关闭 A2A 连接后共享服务继续运行。
+
+也可手动配置 `codex.wsUrl` 或环境变量 `A2A_CODEX_WS_URL`。该环境变量优先于 profile 配置，空值使用 stdio。安装器创建的服务只绑定本机回环地址。
+
+`a2a_session(inspect)` 的 `workspace_sessions` 按最近更新时间列出当前工作目录中该驱动的会话，并显示该会话的活跃任务。可在确认模型与推理强度时选定已有 `session_key`，延续相关任务的上下文。
+
 ## 用 Agent 安装
 
 把 [A 端接入 Prompt](prompts/install-a-side.md) 交给你希望用作 A 端的 Agent，再用一句话指定组合和项目目录，例如：

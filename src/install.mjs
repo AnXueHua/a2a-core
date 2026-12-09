@@ -5,9 +5,11 @@ import { parseArgs } from "node:util";
 import { loadConfig, REPO_ROOT } from "./config.mjs";
 import { WORKER_NAMES, loadWorkerDriver } from "./drivers/registry.mjs";
 import { installLeader } from "./install-leader.mjs";
+import { resolveCodexBinary } from "./drivers/codex-app-server.mjs";
+import { applySharedWs, planSharedWs } from "./codex-shared-ws.mjs";
 
 const hosts = ["codex", "antigravity", "claude", "dsh"];
-const usage = "npm run setup -- --a <" + hosts.join("|") + "> --b <" + WORKER_NAMES.join("|") + "> [--workspace PATH] [--audit|--no-audit] [--check] [--apply]";
+const usage = "npm run setup -- --a <" + hosts.join("|") + "> --b <" + WORKER_NAMES.join("|") + "> [--workspace PATH] [--audit|--no-audit] [--shared-ws|--no-shared-ws] [--ws-port PORT] [--check] [--apply]";
 
 async function main() {
   const { values } = parseArgs({ allowNegative: true, options: {
@@ -18,6 +20,8 @@ async function main() {
     "worker-bin": { type: "string" },
     "leader-bin": { type: "string" },
     audit: { type: "boolean" },
+    "shared-ws": { type: "boolean" },
+    "ws-port": { type: "string" },
     check: { type: "boolean" },
     apply: { type: "boolean" },
     help: { type: "boolean" },
@@ -28,6 +32,11 @@ async function main() {
   }
   const { a, b } = values;
   if (!hosts.includes(a) || !WORKER_NAMES.includes(b)) throw new Error(usage);
+  const sharedWs = values["shared-ws"];
+  if ((sharedWs !== undefined || values["ws-port"] !== undefined) && b !== "codex") {
+    throw new Error("Shared WebSocket options require --b codex");
+  }
+  if (values["ws-port"] !== undefined && sharedWs !== true) throw new Error("--ws-port requires --shared-ws");
   const profile = values.profile ?? a + "-" + b;
   if (!/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(profile)) throw new Error("Invalid profile name");
   const workspace = fs.realpathSync(values.workspace);
@@ -50,24 +59,49 @@ async function main() {
   const args = { leader: a, workspace, adapterPath, configPath, dataDir: selected.dataDir, nodePath: process.execPath, leaderBin: values["leader-bin"] };
   const plan = await installLeader({ ...args, apply: false });
   let health;
-  if (values.check || values.apply) {
+  // The shared endpoint can only be provisioned on Windows. Its preview never starts a worker.
+  const apply = values.apply && (sharedWs === undefined || process.platform === "win32");
+  const checkWorker = async (wsOptions = {}) => {
     const baseline = loadConfig();
     const config = {
       ...baseline,
       ...selected,
-      codex: { ...baseline.codex, ...selected.codex },
+      codex: { ...baseline.codex, ...selected.codex, auditEffectiveConfig, ...wsOptions },
     };
     const driver = await loadWorkerDriver(b, config);
     try {
       const result = await driver.health();
       if (!result?.ok || result.authOk === false) throw new Error(result?.detail || "Worker health or authentication check failed");
-      health = { ok: true, authOk: result.authOk, version: result.version };
+      health = { ok: true, authOk: result.authOk, version: result.version, transport: result.transport };
     } finally {
       await driver.shutdown?.();
     }
+  };
+  if (sharedWs === undefined && (values.check || apply)) await checkWorker();
+  let sharedWsPlan;
+  if (sharedWs !== undefined) {
+    const resolved = resolveCodexBinary(selected.codex?.bin || process.env.A2A_CODEX_BIN);
+    const binary = fs.existsSync(resolved) ? path.resolve(resolved) : resolved;
+    sharedWsPlan = planSharedWs({ enable: sharedWs, rawPort: values["ws-port"], codex: selected.codex, binary });
+    if (apply) {
+      const codexHome = loadConfig({ codexHome: selected.codexHome }).codex.home;
+      sharedWsPlan = await applySharedWs(sharedWsPlan, {
+        profile, profileDir, codex: selected.codex, binary, codexHome,
+        checkWorker: (wsUrl) => checkWorker({ wsUrl, wsTaskProfile: profile }),
+      });
+      selected.codex = { ...selected.codex };
+      delete selected.A2A_CODEX_WS_URL;
+      if (sharedWs) {
+        selected.codex.wsUrl = sharedWsPlan.wsUrl;
+        selected.codex.wsTaskProfile = profile;
+      } else {
+        delete selected.codex.wsUrl;
+        delete selected.codex.wsTaskProfile;
+      }
+    }
   }
   let leader = plan;
-  if (values.apply) {
+  if (apply) {
     fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
     const temporary = configPath + "." + process.pid + ".tmp";
     fs.writeFileSync(temporary, JSON.stringify(selected, null, 2) + "\n", { mode: 0o600, flag: "wx" });
@@ -86,6 +120,7 @@ async function main() {
     configPath,
     leader,
     health,
+    sharedWs: sharedWsPlan,
     applyRequested: Boolean(values.apply),
   }, null, 2));
 }

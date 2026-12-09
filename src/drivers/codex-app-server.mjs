@@ -7,6 +7,7 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { A2AError } from "../core/constants.mjs";
 import { normalizePathKey } from "../config.mjs";
+import { recoverSharedWs } from "../codex-shared-ws.mjs";
 
 const ASK_COORDINATOR_TOOL = {
   type: "function",
@@ -164,13 +165,15 @@ export function auditEffectiveThreadSettings(codexCfg, requestedCwd, res, sandbo
 
 export function createCodexAppServerDriver({ config, logger = console }) {
   const codexCfg = config.codex;
+  const transport = codexCfg.wsUrl ? "ws" : "stdio";
   let proc = null;
+  let socket = null;
   let connGen = 0;
   let nextRpcId = 1;
   let connectPromise = null;
+  let connectAbort;
   const pendingRpc = new Map(); // id -> { resolve, reject, timer }
   const activeByThread = new Map(); // threadId -> { taskId, turnId, emit, deltaBuffer, lastAgentMessage, diff, tokenUsage }
-  const mcpByThread = new Map(); // threadId -> { [name]: status }
   const threadWarnings = new Map(); // threadId -> string[]
   let supportsDynamicTools = true;
   let confirmedDynamicTools = false;
@@ -185,7 +188,7 @@ export function createCodexAppServerDriver({ config, logger = console }) {
       options: Array.isArray(args.options) ? args.options : [],
       allow_other: args.allow_other !== false,
     };
-    void active.emit({
+    emitPendingRequest(active, {
       type: "turn.pending_request",
       ...base,
       kind: "ask_coordinator",
@@ -195,6 +198,12 @@ export function createCodexAppServerDriver({ config, logger = console }) {
         reply_hint: "Call a2a_task_reply(task_id, ask_id, text=...) to answer and resume this turn.",
       },
     });
+  }
+
+  // Only requests forwarded to the engine may resolve an ask on this connection.
+  function emitPendingRequest(active, event) {
+    active.pendingRequests.add(event.nativeRequestId);
+    void active.emit(event);
   }
 
   async function handleCoordinatorHttp(req, res) {
@@ -235,7 +244,9 @@ export function createCodexAppServerDriver({ config, logger = console }) {
       const id = `mcp-${randomUUID()}`;
       const gen = connGen;
       res.once("close", () => {
-        if (!res.writableEnded) void active.emit({ type: "turn.request_resolved", nativeRequestId: id, connGen: gen });
+        if (active.pendingRequests.delete(id) && !res.writableEnded) {
+          void active.emit({ type: "turn.request_resolved", nativeRequestId: id, connGen: gen });
+        }
       });
       emitCoordinatorAsk(active, {
         nativeSessionId: threadId, turnId: active.turnId, nativeRequestId: id, connGen: gen,
@@ -285,31 +296,47 @@ export function createCodexAppServerDriver({ config, logger = console }) {
     };
   }
 
-  function buildArgs() {
-    const args = ["app-server", "--stdio"];
-    if (codexCfg.enableDefaultRequestUserInput) {
-      args.push("--enable", "default_mode_request_user_input");
-    }
-    if (codexCfg.disableHooks) {
-      args.push("--disable", "hooks");
-    }
-    if (process.platform === "win32") {
-      const windowsSandbox = codexCfg.windowsSandbox || "unelevated";
-      args.push("-c", `windows.sandbox=${JSON.stringify(windowsSandbox)}`);
-    }
-    args.push("-c", "notify=[]");
-    args.push("-c", 'developer_instructions=""');
+  // The shared server also serves Desktop. Apply worker-specific settings to its threads only.
+  function workerOverrides() {
+    const overrides = {};
+    if (codexCfg.enableDefaultRequestUserInput) overrides["features.default_mode_request_user_input"] = true;
+    if (codexCfg.disableHooks) overrides["features.hooks"] = false;
+    if (process.platform === "win32") overrides["windows.sandbox"] = codexCfg.windowsSandbox || "unelevated";
+    overrides.notify = [];
+    overrides.developer_instructions = "";
     for (const name of new Set(["dsh_a2a", "a2a-core", ...(codexCfg.disabledMcpServers || [])])) {
       if (!/^[A-Za-z0-9_-]+$/.test(name)) {
         throw new A2AError("invalid_worker_config", "Disabled MCP server names must be unquoted TOML keys");
       }
-      const disabled = `{enabled=false,command=${JSON.stringify(process.execPath)},args=["--version"]}`;
-      args.push("-c", `mcp_servers.${name}=${disabled}`);
+      overrides[`mcp_servers.${name}`] = { enabled: false, command: process.execPath, args: ["--version"] };
+    }
+    return overrides;
+  }
+
+  function buildArgs() {
+    const args = ["app-server", "--stdio"];
+    const overrides = workerOverrides();
+    for (const [key, value] of Object.entries(overrides)) {
+      if (key.startsWith("features.")) {
+        args.push(value ? "--enable" : "--disable", key.slice("features.".length));
+        continue;
+      }
+      const toml = key.startsWith("mcp_servers.")
+        ? `{enabled=false,command=${JSON.stringify(value.command)},args=["--version"]}`
+        : JSON.stringify(value);
+      args.push("-c", `${key}=${toml}`);
     }
     return args;
   }
 
   function writeLine(obj) {
+    if (transport === "ws") {
+      if (socket?.readyState !== WebSocket.OPEN) {
+        throw new A2AError("driver_disconnected", "codex app-server WebSocket is not open");
+      }
+      socket.send(JSON.stringify(obj));
+      return;
+    }
     if (!proc || proc.killed || !proc.stdin.writable) {
       throw new A2AError("driver_disconnected", "codex app-server stdin is not writable");
     }
@@ -344,22 +371,24 @@ export function createCodexAppServerDriver({ config, logger = console }) {
 
   function handleNotification(method, params) {
     const threadId = params?.threadId || params?.thread?.id || "";
-
-    if (method === "mcpServer/startupStatus/updated" && threadId) {
-      const map = mcpByThread.get(threadId) || {};
-      map[params.name] = params.status;
-      mcpByThread.set(threadId, map);
+    const active = threadId ? activeByThread.get(threadId) : null;
+    if (method === "serverRequest/resolved") {
+      const id = params?.requestId;
+      const matches = threadId ? [active] : [...activeByThread.values()];
+      const owners = matches.filter((entry) => entry?.pendingRequests.has(id));
+      if (owners.length === 1) {
+        owners[0].pendingRequests.delete(id);
+        void owners[0].emit({ type: "turn.request_resolved", nativeRequestId: id, connGen });
+      }
       return;
     }
-
-    if (method === "warning" && threadId) {
+    if (method === "warning" && threadId && (active || transport === "stdio")) {
       const list = threadWarnings.get(threadId) || [];
       list.push(String(params.message || ""));
       threadWarnings.set(threadId, list);
       return;
     }
 
-    const active = threadId ? activeByThread.get(threadId) : null;
     if (!active) return;
     const eventTurnId = params?.turnId || params?.turn?.id;
     if (eventTurnId && active.turnId && eventTurnId !== active.turnId) return;
@@ -408,14 +437,6 @@ export function createCodexAppServerDriver({ config, logger = console }) {
       }
       return;
     }
-    if (method === "serverRequest/resolved") {
-      void active.emit({
-        type: "turn.request_resolved",
-        nativeRequestId: params?.requestId,
-        connGen,
-      });
-      return;
-    }
     if (method === "turn/completed") {
       const turn = params?.turn || {};
       const itemMsg = Array.isArray(turn.items)
@@ -423,6 +444,7 @@ export function createCodexAppServerDriver({ config, logger = console }) {
         : "";
       const lastMessage = active.finalAgentMessage || itemMsg || active.lastAgentMessage || active.deltaBuffer || "";
       activeByThread.delete(threadId);
+      if (transport === "ws") threadWarnings.delete(threadId);
       void active.emit({
         type: "turn.completed",
         status: turn.status || "failed",
@@ -439,7 +461,7 @@ export function createCodexAppServerDriver({ config, logger = console }) {
     const threadId = params?.threadId || "";
     const active = threadId ? activeByThread.get(threadId) : null;
     if (!active || (params?.turnId && active.turnId && params.turnId !== active.turnId)) {
-      sendServerError(id, -32001, `no active task for thread ${threadId}`);
+      if (transport === "stdio") sendServerError(id, -32001, `no active task for thread ${threadId}`);
       return;
     }
 
@@ -464,7 +486,7 @@ export function createCodexAppServerDriver({ config, logger = console }) {
     }
 
     if (method === "item/tool/requestUserInput") {
-      void active.emit({
+      emitPendingRequest(active, {
         type: "turn.pending_request",
         ...base,
         kind: "clarification",
@@ -480,7 +502,7 @@ export function createCodexAppServerDriver({ config, logger = console }) {
     }
 
     if (method === "item/commandExecution/requestApproval") {
-      void active.emit({
+      emitPendingRequest(active, {
         type: "turn.pending_request",
         ...base,
         kind: "command_approval",
@@ -503,7 +525,7 @@ export function createCodexAppServerDriver({ config, logger = console }) {
     }
 
     if (method === "item/fileChange/requestApproval") {
-      void active.emit({
+      emitPendingRequest(active, {
         type: "turn.pending_request",
         ...base,
         kind: "file_approval",
@@ -520,7 +542,7 @@ export function createCodexAppServerDriver({ config, logger = console }) {
     }
 
     if (method === "item/permissions/requestApproval") {
-      void active.emit({
+      emitPendingRequest(active, {
         type: "turn.pending_request",
         ...base,
         kind: "permissions_approval",
@@ -538,7 +560,7 @@ export function createCodexAppServerDriver({ config, logger = console }) {
     }
 
     if (method === "mcpServer/elicitation/request") {
-      void active.emit({
+      emitPendingRequest(active, {
         type: "turn.pending_request",
         ...base,
         kind: "elicitation",
@@ -554,93 +576,179 @@ export function createCodexAppServerDriver({ config, logger = console }) {
     sendServerError(id, -32601, `unsupported server request method: ${method}`);
   }
 
+  function handleMessage(line) {
+    let msg;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg !== "object") return;
+    if (msg.method && msg.id !== undefined) {
+      handleServerRequest(msg.id, msg.method, msg.params);
+    } else if (msg.method) {
+      handleNotification(msg.method, msg.params);
+    } else if (msg.id !== undefined) {
+      const entry = pendingRpc.get(msg.id);
+      if (!entry) return;
+      pendingRpc.delete(msg.id);
+      clearTimeout(entry.timer);
+      if (msg.error) entry.reject(new A2AError("codex_rpc_error", msg.error.message || JSON.stringify(msg.error), msg.error));
+      else entry.resolve(msg.result);
+    }
+  }
+
+  // A lost connection retires every in-flight RPC, turn, and reply handle before reconnecting.
+  function onDisconnect(code, signal) {
+    const deadGen = connGen++;
+    threadWarnings.clear();
+    coordinatorRoutes.clear();
+    coordinatorServer?.closeAllConnections();
+    for (const [id, entry] of pendingRpc) {
+      clearTimeout(entry.timer);
+      pendingRpc.delete(id);
+      entry.reject(new A2AError("driver_exited", `codex app-server connection ended (code=${code}, signal=${signal})`));
+    }
+    for (const [threadId, active] of activeByThread) {
+      activeByThread.delete(threadId);
+      void active.emit({
+        type: "turn.completed",
+        status: "failed",
+        lastMessage: active.lastAgentMessage || active.deltaBuffer,
+        error: `codex_app_server_exited (gen=${deadGen}, code=${code})`,
+      });
+    }
+  }
+
+  // Every callback checks socket identity because a failed handshake can close after a retry starts.
+  async function openSocket(url, signal) {
+    signal.throwIfAborted();
+    const client = new WebSocket(url);
+    socket = client;
+    client.addEventListener("message", ({ data }) => {
+      if (socket === client && typeof data === "string") handleMessage(data);
+    });
+    client.addEventListener("close", ({ code }) => {
+      if (socket !== client) return;
+      socket = null;
+      onDisconnect(code, null);
+    });
+    const deadline = AbortSignal.any([signal, AbortSignal.timeout(2_000)]);
+    try {
+      await new Promise((resolve, reject) => {
+        const fail = () => reject(new A2AError("driver_disconnected", "Could not open Codex app-server WebSocket"));
+        deadline.addEventListener("abort", fail, { once: true });
+        client.addEventListener("open", () => {
+          deadline.removeEventListener("abort", fail);
+          resolve();
+        }, { once: true });
+        client.addEventListener("error", fail, { once: true });
+        client.addEventListener("close", fail, { once: true });
+      });
+    } catch (err) {
+      if (socket === client) socket = null;
+      client.close();
+      throw err;
+    }
+  }
+
+  async function connectWs(signal) {
+    const url = new URL(codexCfg.wsUrl);
+    try {
+      await openSocket(url, signal);
+    } catch (err) {
+      signal.throwIfAborted();
+      const recovered = await recoverSharedWs({
+        url, binary: () => resolveCodexBinary(codexCfg.bin), codexHome: codexCfg.home,
+        taskProfile: codexCfg.wsTaskProfile, signal,
+      });
+      if (!recovered) throw err;
+      await openSocket(url, signal);
+    }
+  }
+
+  function connectStdio() {
+    const bin = resolveCodexBinary(codexCfg.bin);
+    const args = buildArgs();
+    const cacheKey = createHash("sha256").update(codexCfg.home).digest("hex").slice(0, 16);
+    const cacheRoot = path.join(os.tmpdir(), `a2a-codex-cache-${cacheKey}`);
+    const temp = cacheRoot;
+    fs.mkdirSync(temp, { recursive: true, mode: 0o700 });
+    const pytestCache = path.join(cacheRoot, "pytest").split(path.sep).join("/");
+    const child = spawn(bin, args, {
+      stdio: ["pipe", "pipe", "pipe"],
+      env: {
+        ...process.env,
+        CODEX_HOME: codexCfg.home,
+        A2A_WORKER_ROLE: "codex",
+        TEMP: temp,
+        TMP: temp,
+        TMPDIR: temp,
+        npm_config_cache: path.join(cacheRoot, "npm"),
+        PIP_CACHE_DIR: path.join(cacheRoot, "pip"),
+        PYTEST_CACHE_DIR: pytestCache,
+        PYTEST_ADDOPTS: [process.env.PYTEST_ADDOPTS, `-o cache_dir="${pytestCache}"`].filter(Boolean).join(" "),
+      },
+      windowsHide: true,
+    });
+    proc = child;
+
+    child.stderr.on("data", (chunk) => {
+      const txt = String(chunk).trim();
+      if (txt) logger.warn?.(`[codex app-server] ${txt}`);
+    });
+
+    createInterface({ input: child.stdout }).on("line", (line) => {
+      if (proc === child) handleMessage(line);
+    });
+
+    const disconnectChild = (code, signal) => {
+      if (proc !== child) return;
+      proc = null;
+      onDisconnect(code, signal);
+    };
+    child.once("exit", disconnectChild);
+    child.once("error", (err) => disconnectChild(err.code || err.message, null));
+    child.stdin.on("error", (err) => {
+      disconnectChild(err.code || err.message, null);
+      child.kill();
+    });
+  }
+
+  function closeConnection() {
+    const client = socket;
+    const child = proc;
+    socket = null;
+    proc = null;
+    // Engine shutdown owns task persistence. Unexpected exits use onDisconnect.
+    if (client || child) {
+      connGen += 1;
+      activeByThread.clear();
+      threadWarnings.clear();
+      for (const entry of pendingRpc.values()) {
+        clearTimeout(entry.timer);
+        entry.reject(new A2AError("driver_disconnected", "codex app-server connection closed"));
+      }
+      pendingRpc.clear();
+    }
+    client?.close();
+    child?.kill();
+  }
+
   async function ensureConnected() {
     if (connectPromise) return connectPromise;
-    if (proc && !proc.killed && proc.exitCode === null) return;
+    // Wait for a closing socket to retire its active turns before assigning a new generation.
+    if (socket?.readyState === WebSocket.CLOSING) {
+      await new Promise((resolve) => socket.addEventListener("close", resolve, { once: true }));
+      return ensureConnected();
+    }
+    if (socket?.readyState === WebSocket.OPEN || (proc && !proc.killed && proc.exitCode === null)) return;
 
+    connectAbort = new AbortController();
     connectPromise = (async () => {
-      const bin = resolveCodexBinary(codexCfg.bin);
-      const args = buildArgs();
       connGen += 1;
-      const myGen = connGen;
-
-      const cacheKey = createHash("sha256").update(codexCfg.home).digest("hex").slice(0, 16);
-      const cacheRoot = path.join(os.tmpdir(), `a2a-codex-cache-${cacheKey}`);
-      const temp = cacheRoot;
-      fs.mkdirSync(temp, { recursive: true, mode: 0o700 });
-      const pytestCache = path.join(cacheRoot, "pytest").split(path.sep).join("/");
-      const child = spawn(bin, args, {
-        stdio: ["pipe", "pipe", "pipe"],
-        env: {
-          ...process.env,
-          CODEX_HOME: codexCfg.home,
-          A2A_WORKER_ROLE: "codex",
-          TEMP: temp,
-          TMP: temp,
-          TMPDIR: temp,
-          npm_config_cache: path.join(cacheRoot, "npm"),
-          PIP_CACHE_DIR: path.join(cacheRoot, "pip"),
-          PYTEST_CACHE_DIR: pytestCache,
-          PYTEST_ADDOPTS: [process.env.PYTEST_ADDOPTS, `-o cache_dir="${pytestCache}"`].filter(Boolean).join(" "),
-        },
-        windowsHide: true,
-      });
-      proc = child;
-
-      child.stderr.on("data", (chunk) => {
-        const txt = String(chunk).trim();
-        if (txt) logger.warn?.(`[codex app-server] ${txt}`);
-      });
-
-      createInterface({ input: child.stdout }).on("line", (line) => {
-        if (!line.trim()) return;
-        let msg;
-        try {
-          msg = JSON.parse(line);
-        } catch {
-          return;
-        }
-        if (msg.method && msg.id !== undefined) {
-          handleServerRequest(msg.id, msg.method, msg.params);
-        } else if (msg.method) {
-          handleNotification(msg.method, msg.params);
-        } else if (msg.id !== undefined) {
-          const entry = pendingRpc.get(msg.id);
-          if (!entry) return;
-          pendingRpc.delete(msg.id);
-          clearTimeout(entry.timer);
-          if (msg.error) entry.reject(new A2AError("codex_rpc_error", msg.error.message || JSON.stringify(msg.error), msg.error));
-          else entry.resolve(msg.result);
-        }
-      });
-
-      const onDisconnect = (code, signal) => {
-        if (proc !== child) return;
-        proc = null;
-        mcpByThread.clear();
-        threadWarnings.clear();
-        for (const [id, entry] of pendingRpc.entries()) {
-          clearTimeout(entry.timer);
-          pendingRpc.delete(id);
-          entry.reject(new A2AError("driver_exited", `codex app-server exited (code=${code}, signal=${signal})`));
-        }
-        for (const [threadId, active] of activeByThread.entries()) {
-          activeByThread.delete(threadId);
-          void active.emit({
-            type: "turn.completed",
-            status: "failed",
-            lastMessage: active.lastAgentMessage || active.deltaBuffer,
-            error: `codex_app_server_exited (gen=${myGen}, code=${code})`,
-          });
-        }
-      };
-      child.once("exit", onDisconnect);
-      child.once("error", (err) => onDisconnect(err.code || err.message, null));
-      child.stdin.on("error", (err) => {
-        onDisconnect(err.code || err.message, null);
-        child.kill();
-      });
-
+      if (transport === "ws") await connectWs(connectAbort.signal);
+      else connectStdio();
       await rpcCall("initialize", {
         clientInfo: { name: "a2a-core", version: "0.1.0" },
         capabilities: { experimentalApi: true },
@@ -651,9 +759,10 @@ export function createCodexAppServerDriver({ config, logger = console }) {
     try {
       await connectPromise;
     } catch (err) {
-      proc?.kill();
+      closeConnection();
       throw err;
     } finally {
+      connectAbort = null;
       connectPromise = null;
     }
   }
@@ -722,6 +831,7 @@ export function createCodexAppServerDriver({ config, logger = console }) {
         const acct = await rpcCall("account/read", { refreshToken: false });
         const limits = await rpcCall("account/rateLimits/read", {}).catch(() => null);
         return {
+          transport,
           ok: Boolean(acct?.account),
           authOk: Boolean(acct?.account),
           version: resolveCodexBinary(codexCfg.bin),
@@ -731,7 +841,7 @@ export function createCodexAppServerDriver({ config, logger = console }) {
           rateLimits: limits,
         };
       } catch (err) {
-        return { ok: false, authOk: false, detail: String(err?.message ?? err) };
+        return { transport, ok: false, authOk: false, detail: String(err?.message ?? err) };
       }
     },
 
@@ -822,6 +932,7 @@ export function createCodexAppServerDriver({ config, logger = console }) {
         approvalsReviewer: codexCfg.approvalsReviewer,
         developerInstructions: WORKER_DEVELOPER_INSTRUCTIONS,
       };
+      if (transport === "ws") params.config = workerOverrides();
       const method = existingSessionId ? "thread/resume" : "thread/start";
       if (existingSessionId) {
         params.threadId = existingSessionId;
@@ -833,7 +944,7 @@ export function createCodexAppServerDriver({ config, logger = console }) {
 
       const useCoordinatorMcp = async () => {
         const endpoint = await coordinatorConfig();
-        params.config = endpoint.config;
+        params.config = { ...params.config, ...endpoint.config };
         try {
           const result = await rpcCall(method, params);
           if (!result?.thread?.id) throw new A2AError("worker_thread_missing", "Codex returned no worker thread");
@@ -886,6 +997,7 @@ export function createCodexAppServerDriver({ config, logger = console }) {
         finalAgentMessage: "",
         commandRuns: new Map(),
         mcpItems: new Set(),
+        pendingRequests: new Set(),
         diff: "",
         tokenUsage: {},
       });
@@ -968,7 +1080,12 @@ export function createCodexAppServerDriver({ config, logger = console }) {
     },
 
     async releaseIdleSession({ nativeSessionId }) {
-      if (!codexCfg.unsubscribeOnIdle || !nativeSessionId || !proc) return;
+      if (!codexCfg.unsubscribeOnIdle || !nativeSessionId || (!proc && socket?.readyState !== WebSocket.OPEN)) return;
+      if (transport === "ws") {
+        for (const [routePath, route] of coordinatorRoutes) {
+          if (route.threadId === nativeSessionId) coordinatorRoutes.delete(routePath);
+        }
+      }
       await rpcCall("thread/unsubscribe", { threadId: nativeSessionId }).catch(() => {});
     },
 
@@ -979,14 +1096,13 @@ export function createCodexAppServerDriver({ config, logger = console }) {
     },
 
     async shutdown() {
+      connectAbort?.abort();
+      closeConnection();
       coordinatorServer?.closeAllConnections();
       coordinatorServer?.close();
       coordinatorServer = null;
       coordinatorRoutes.clear();
-      if (proc && !proc.killed) {
-        proc.kill();
-        proc = null;
-      }
+      await connectPromise?.catch(() => {});
     },
   };
 }

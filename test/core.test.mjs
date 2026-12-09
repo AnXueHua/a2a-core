@@ -1,17 +1,21 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
+import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { createInterface } from "node:readline";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { startDaemon } from "../src/daemon.mjs";
 import { loadConfig } from "../src/config.mjs";
 import { installLeader } from "../src/install-leader.mjs";
+import { waitForSharedWs } from "../src/codex-shared-ws.mjs";
 import { loadWorkerDriver, WORKER_NAMES } from "../src/drivers/registry.mjs";
 import { createA2AEngine } from "../src/core/engine.mjs";
 import { validateDriverPolicy, validateWorkspaceCwd } from "../src/core/policy.mjs";
-import { auditEffectiveThreadSettings } from "../src/drivers/codex-app-server.mjs";
+import { auditEffectiveThreadSettings, createCodexAppServerDriver } from "../src/drivers/codex-app-server.mjs";
 import { captureWorkspaceStatus, diffWorkspaceSnapshots } from "../src/core/workspace.mjs";
 import { openLedger } from "../src/core/ledger.mjs";
 import { assertWorkerDriver } from "../src/drivers/driver.mjs";
@@ -33,6 +37,71 @@ function makeTempSetup() {
   const ledger = openLedger(cfg.dbPath);
   const engine = createA2AEngine({ config: cfg, ledger });
   return { dir, repoA, repoB, cfg, ledger, engine, cleanup: () => { ledger.close(); fs.rmSync(dir, { recursive: true, force: true }); } };
+}
+
+// Minimal text/close WebSocket fixture. The driver uses Node's real client and upgrade handshake.
+function mockWebSocketServer(onRpc) {
+  const peers = new Set();
+  const http = createServer((req, res) => res.writeHead(req.url === "/readyz" ? 200 : 404).end());
+  http.on("upgrade", (req, socket, head) => {
+    const accept = createHash("sha1")
+      .update(req.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
+    socket.write("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" +
+      `Sec-WebSocket-Accept: ${accept}\r\n\r\n`);
+    const peer = {
+      socket,
+      send(message) {
+        const body = Buffer.from(JSON.stringify(message));
+        const header = body.length < 126 ? Buffer.from([0x81, body.length]) : Buffer.from([0x81, 126, body.length >> 8, body.length & 255]);
+        socket.write(Buffer.concat([header, body]));
+      },
+    };
+    peers.add(peer);
+    socket.on("error", () => {});
+    socket.on("close", () => peers.delete(peer));
+    let buffer = Buffer.alloc(0);
+    function readFrames(chunk) {
+      buffer = Buffer.concat([buffer, chunk]);
+      while (buffer.length >= 2) {
+        const opcode = buffer[0] & 15;
+        let length = buffer[1] & 127;
+        const offset = length === 126 ? 4 : 2;
+        assert.ok(length < 127, "fixture only handles frames up to 65535 bytes");
+        if (buffer.length < offset) return;
+        if (offset === 4) length = buffer.readUInt16BE(2);
+        assert.ok(buffer[1] & 128, "client frames must be masked");
+        if (buffer.length < offset + 4 + length) return;
+        const key = buffer.subarray(offset, offset + 4);
+        const body = buffer.subarray(offset + 4, offset + 4 + length);
+        buffer = buffer.subarray(offset + 4 + length);
+        for (let i = 0; i < body.length; i += 1) body[i] ^= key[i % 4];
+        if (opcode === 8) {
+          socket.end(Buffer.concat([Buffer.from([0x88, body.length]), body]));
+          return;
+        }
+        assert.equal(opcode, 1);
+        onRpc(peer, JSON.parse(body));
+      }
+    }
+    socket.on("data", readFrames);
+    if (head.length) readFrames(head);
+  });
+  return {
+    http,
+    peers,
+    broadcast(message) { for (const peer of peers) peer.send(message); },
+    async listen(port = 0) {
+      await new Promise((resolve, reject) => {
+        http.once("error", reject);
+        http.listen(port, "127.0.0.1", resolve);
+      });
+      return http.address().port;
+    },
+    async close() {
+      for (const peer of peers) peer.socket.destroy();
+      await new Promise((resolve) => http.close(resolve));
+    },
+  };
 }
 
 test("1. Pluggable non-Codex driver works with zero Codex coupling", async () => {
@@ -458,19 +527,29 @@ test("6. Boot reconcile fails interrupted live tasks while preserving turn-end n
   }
 });
 
-test("7. MCP stdio adapter exposes all 9 tools and handles initialize/tools/list", async () => {
+test("7. MCP stdio adapter exposes all 9 tools and handles initialize/tools/list", { timeout: 5000 }, async (t) => {
+  const { userHome, workspace } = fixture(t);
   const mcpPath = path.resolve("src/adapter-mcp.mjs");
-  const child = spawn(process.execPath, [mcpPath], { stdio: ["pipe", "pipe", "pipe"] });
+  const env = {
+    ...process.env, A2A_CONFIG_FILE: path.join(userHome, "test.config.json"),
+    A2A_DATA_DIR: userHome,
+  };
+  // This fixture represents A-side even when npm test itself is delegated by A2A.
+  delete env.A2A_WORKER_ROLE;
+  const child = spawn(process.execPath, [mcpPath], { cwd: workspace, env, stdio: ["pipe", "pipe", "pipe"] });
   try {
     const responses = [];
-    child.stdout.on("data", (d) => {
-      for (const line of d.toString().split(/\r?\n/)) {
-        if (line.trim()) responses.push(JSON.parse(line));
-      }
+    const ready = new Promise((resolve, reject) => {
+      child.once("error", reject);
+      child.once("close", (code) => reject(new Error(`MCP adapter exited before responding (code=${code})`)));
+      createInterface({ input: child.stdout }).on("line", (line) => {
+        responses.push(JSON.parse(line));
+        if (responses.length === 2) resolve();
+      });
     });
     child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} }) + "\n");
     child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }) + "\n");
-    await new Promise((r) => setTimeout(r, 500));
+    await ready;
     const init = responses.find((r) => r.id === 1);
     const list = responses.find((r) => r.id === 2);
     assert.equal(init.result.serverInfo.name, "a2a-core");
@@ -820,6 +899,271 @@ test("setup rejects invalid host, worker, and traversal profile without writing"
   }
   assert.deepEqual(fs.readdirSync(context.userHome), []);
   assert.deepEqual(fs.readdirSync(context.workspace), []);
+});
+
+test("shared WebSocket setup previews both directions without starting a worker or writing files", (t) => {
+  const context = fixture(t);
+  const base = ["--a", "antigravity", "--b", "codex", "--check", "--worker-bin", process.execPath];
+  const preview = (...args) => {
+    const result = runSetup(context, [...base, ...args]);
+    assert.equal(result.status, 0, result.stderr);
+    const plan = JSON.parse(result.stdout);
+    assert.equal(plan.applyRequested, false);
+    assert.equal(plan.leader.applied, false);
+    assert.equal(plan.health, undefined);
+    assert.equal(plan.sharedWs.applied, false);
+    return plan.sharedWs;
+  };
+  const enable = preview("--shared-ws", "--ws-port", "23456");
+  assert.equal(enable.wsUrl, "ws://127.0.0.1:23456");
+  assert.deepEqual(enable.environment, {
+    scope: "user", name: "CODEX_APP_SERVER_WS_URL", value: enable.wsUrl, broadcast: "WM_SETTINGCHANGE",
+  });
+  assert.equal(enable.scheduledTask.action, "register-and-start");
+  assert.equal(enable.scheduledTask.trigger, "user-logon");
+  assert.deepEqual(enable.scheduledTask.command, [process.execPath, "app-server", "--listen", enable.wsUrl, "--disable", "hooks"]);
+  assert.equal(preview("--shared-ws").wsUrl, "ws://127.0.0.1:<free-port>");
+  const disable = preview("--no-shared-ws");
+  assert.equal(disable.wsUrl, null);
+  assert.equal(disable.environment.value, null);
+  assert.equal(disable.scheduledTask.action, "stop-and-remove");
+  assert.equal(disable.scheduledTask.name, enable.scheduledTask.name);
+  for (const args of [["--shared-ws", "--ws-port", "65536"], ["--no-shared-ws", "--ws-port", "23456"]]) {
+    const result = runSetup(context, [...base, ...args]);
+    assert.equal(result.status, 1);
+    assert.match(result.stderr, /--ws-port/);
+  }
+  assert.deepEqual(fs.readdirSync(context.userHome), []);
+  assert.deepEqual(fs.readdirSync(context.workspace), []);
+});
+
+test("session inspection lists recent sessions in the given cwd and reports worktree task blockers", async () => {
+  const { engine, ledger, repoA, repoB, cleanup } = makeTempSetup();
+  try {
+    engine.registerDriver(createFakeDriver("codex"));
+    execFileSync("git", ["init", "-q"], { cwd: repoA, windowsHide: true });
+    const subdir = path.join(repoA, "subdir");
+    fs.mkdirSync(subdir);
+    const { cwdKey, workspaceKey } = validateWorkspaceCwd(subdir);
+    assert.notEqual(cwdKey, workspaceKey);
+    for (const [driver, cwd, key, updatedAt] of [
+      ["codex", subdir, "older", 100],
+      ["codex", subdir, "newer", 200],
+      ["codex", repoA, "root-only", 300],
+      ["codex", repoB, "other-worktree", 400],
+      ["claude", subdir, "other-driver", 500],
+    ]) {
+      ledger.upsertSession({
+        driver, cwd, workspace_key: validateWorkspaceCwd(cwd).cwdKey, session_key: key,
+        native_session_id: "native-" + key, configured_model: "gpt-6.2-sol", configured_effort: "low",
+        created_at: updatedAt, updated_at: updatedAt,
+      });
+    }
+    for (const [sessionKey, state] of [["older", "COMPLETED"], ["newer", "INPUT_REQUIRED"]]) {
+      ledger.insertTask({
+        task_id: "task-" + sessionKey, driver: "codex", session_key: sessionKey, cwd: subdir,
+        workspace_key: workspaceKey, instruction: "test", state, created_at: 1, updated_at: 1,
+      });
+    }
+    const result = await engine.sessionInspect({ cwd: subdir });
+    assert.equal(result.session_key, null);
+    assert.ok("b_state" in result);
+    assert.deepEqual(result.workspace_sessions.map((row) => ({ ...row })), [
+      { session_key: "newer", native_session_id: "native-newer", configured_model: "gpt-6.2-sol", configured_effort: "low",
+        updated_at: 200, active_task_id: "task-newer", active_task_state: "INPUT_REQUIRED" },
+      { session_key: "older", native_session_id: "native-older", configured_model: "gpt-6.2-sol", configured_effort: "low",
+        updated_at: 100, active_task_id: null, active_task_state: null },
+    ]);
+  } finally {
+    cleanup();
+  }
+});
+
+test("shared Codex WebSocket isolates threads, resolves asks, and reconnects after server loss", { timeout: 15_000 }, async (t) => {
+  const { cfg, engine, ledger, repoA, repoB, dir, cleanup } = makeTempSetup();
+  let threadCount = 0;
+  let initialized = 0;
+  let auditedHooks = 0;
+  const turns = new Map();
+  const workerReplies = [];
+  const onRpc = (peer, { id, method, params, result, error }) => {
+    if (id === undefined) {
+      assert.equal(method, "initialized");
+      return;
+    }
+    if (!method) {
+      workerReplies.push({ id, result, error });
+      return;
+    }
+    let response = {};
+    if (method === "initialize") initialized++;
+    if (method === "account/read") response = { account: { type: "apiKey" } };
+    if (method === "thread/start" || method === "thread/resume") {
+      assert.equal(params.config["features.hooks"], false);
+      assert.equal(params.config["mcp_servers.a2a-core"].enabled, false);
+      response = {
+        thread: { id: params.threadId || "mock-thread-" + ++threadCount },
+        cwd: params.cwd, sandbox: { type: "workspaceWrite", networkAccess: false },
+        approvalPolicy: params.approvalPolicy, approvalsReviewer: params.approvalsReviewer,
+      };
+    }
+    if (method === "hooks/list") auditedHooks++;
+    if (["mcpServerStatus/list", "hooks/list", "model/list"].includes(method)) response = { data: [] };
+    if (method === "turn/start") {
+      const turn = { id: "turn-" + (turns.size + 1) };
+      turns.set(params.threadId, { peer, turn });
+      response = { turn };
+    }
+    peer.send({ id, result: response });
+  };
+  let server = mockWebSocketServer(onRpc);
+  const port = await server.listen();
+  const config = {
+    ...cfg, auditEffectiveConfig: true,
+    codex: { ...cfg.codex, auditEffectiveConfig: true, home: dir, wsUrl: `ws://127.0.0.1:${port}`, wsTaskProfile: undefined },
+  };
+  const driver = createCodexAppServerDriver({ config });
+  const second = createCodexAppServerDriver({ config });
+  t.after(async () => {
+    await engine.shutdown();
+    await second.shutdown();
+    await server.close();
+    cleanup();
+  });
+  engine.registerDriver(driver);
+  const card = await engine.card();
+  assert.equal(card.drivers.codex.transport, "ws");
+  assert.ok(!Object.values(card.drivers.codex).includes(config.codex.wsUrl));
+  const task = await engine.taskSend({
+    cwd: repoA, session_key: "reuse", instruction: "test primary client", idempotency_key: "ws-task-primary",
+    model: "gpt-6.2-sol", effort: "low",
+  });
+  const { nativeSessionId: otherThread } = await second.ensureSession({ cwd: repoB });
+  const otherEvents = [];
+  await second.startTurn({ taskId: "other", nativeSessionId: otherThread, cwd: repoB, instruction: "test second client",
+    emit: (event) => otherEvents.push(event) });
+  const threadId = ledger.getTask(task.task_id).native_session_id;
+  assert.ok(turns.has(threadId));
+  assert.equal(auditedHooks, 2);
+  const notify = (method, params) => server.broadcast({ method, params });
+  notify("item/agentMessage/delta", { threadId, delta: "primary" });
+  notify("item/agentMessage/delta", { threadId: otherThread, delta: "secondary" });
+  notify("turn/completed", { threadId: "desktop-untracked", turn: { status: "completed" } });
+  server.broadcast({
+    id: 42, method: "item/tool/call", params: {
+      threadId, tool: "ask_coordinator", arguments: { question: "Continue?" },
+    },
+  });
+  const blocked = await engine.taskWait({ task_id: task.task_id, wait_ms: 3000 });
+  assert.equal(blocked.state, "INPUT_REQUIRED");
+  const askId = blocked.pending_input.ask_id;
+  assert.equal(ledger.getTask(task.task_id).last_message, "primary");
+  await second.health();
+  assert.deepEqual(otherEvents.map((event) => event.deltaText), ["secondary"]);
+  assert.deepEqual(workerReplies, [], "the second client does not answer a request for a foreign thread");
+  notify("serverRequest/resolved", { threadId: otherThread, requestId: 42 });
+  await driver.health();
+  assert.equal(ledger.getAsk(askId).status, "OPEN");
+  notify("serverRequest/resolved", { requestId: 42 });
+  await driver.health();
+  assert.equal(ledger.getAsk(askId).status, "STALE");
+  assert.equal(ledger.getTask(task.task_id).state, "WORKING");
+  notify("turn/completed", { threadId: otherThread, turn: { status: "completed" } });
+  await second.health();
+  await second.shutdown();
+  assert.equal((await driver.health()).ok, true);
+  assert.equal((await fetch(`http://127.0.0.1:${port}/readyz`)).status, 200);
+  assert.equal(initialized, 2);
+
+  await server.close();
+  const failed = await engine.taskWait({ task_id: task.task_id, wait_ms: 3000 });
+  assert.equal(failed.state, "FAILED");
+  assert.match(ledger.getTask(task.task_id).error_reason, /codex_app_server_exited/);
+  server = mockWebSocketServer(onRpc);
+  await server.listen(port);
+  const next = await engine.taskSend({
+    cwd: repoA, session_key: "reuse", instruction: "continue on recovered socket", idempotency_key: "ws-reconnect",
+  });
+  assert.equal(initialized, 3);
+  assert.equal(ledger.getTask(next.task_id).native_session_id, threadId);
+  const summary = { outcome: "done", summary: "Recovered", questions: [], test_runs: [] };
+  notify("item/completed", { threadId, item: { type: "agentMessage", phase: "final_answer", text: JSON.stringify(summary) } });
+  notify("turn/completed", { threadId, turn: { ...turns.get(threadId).turn, status: "completed" } });
+  assert.equal((await engine.taskWait({ task_id: next.task_id, wait_ms: 3000 })).state, "COMPLETED");
+});
+
+test("shared WebSocket readiness still polls after the first 15 seconds", async (t) => {
+  let now = 0;
+  t.mock.method(Date, "now", () => now);
+  const fetchProbe = t.mock.method(globalThis, "fetch", async () => {
+    now += 20_000;
+    return new Response(null, { status: now === 20_000 ? 503 : 200 });
+  });
+  await waitForSharedWs("ws://127.0.0.1:23456");
+  assert.equal(fetchProbe.mock.callCount(), 2);
+  assert.equal(fetchProbe.mock.calls[1].arguments[0].pathname, "/readyz");
+});
+
+test("an absent loopback listener starts a detached app-server and waits for readiness", { timeout: 25_000 }, async (t) => {
+  const { root, workspace } = fixture(t, false);
+  let stopUrl;
+  t.after(async () => {
+    if (stopUrl) {
+      const response = await fetch(stopUrl, { signal: AbortSignal.timeout(1000) }).catch(() => null);
+      await response?.text();
+    }
+    await fs.promises.rm(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+  });
+  const probe = mockWebSocketServer(() => {});
+  const port = await probe.listen();
+  await probe.close();
+  const wsUrl = `ws://127.0.0.1:${port}`;
+  const stopPath = "/stop-" + crypto.randomUUID();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  stopUrl = baseUrl + stopPath;
+
+  // The configured binary is Node. Its detached "app-server" entry point lives entirely in the fixture.
+  fs.writeFileSync(path.join(workspace, "app-server"), `
+    import assert from "node:assert/strict";
+    import { createHash } from "node:crypto";
+    import { createServer } from "node:http";
+    ${mockWebSocketServer.toString()}
+    assert.deepEqual(process.argv.slice(2), ["--listen", ${JSON.stringify(wsUrl)}, "--disable", "hooks"]);
+    const mock = mockWebSocketServer((peer, { id, method }) => {
+      if (id !== undefined) peer.send({ id, result: method === "account/read" ? { account: { type: "apiKey" } } : {} });
+    });
+    mock.http.removeAllListeners("request");
+    let probes = 0;
+    mock.http.on("request", (req, res) => {
+      if (req.url === "/readyz") return res.writeHead(++probes === 1 ? 503 : 200).end();
+      if (req.url === ${JSON.stringify(stopPath)}) {
+        res.end("stopping", () => process.exit(0));
+        return;
+      }
+      res.end(String(probes));
+    });
+    await mock.listen(${port});
+    setTimeout(() => process.exit(1), 22000).unref();
+  `);
+  const moduleUrl = new URL("../src/drivers/codex-app-server.mjs", import.meta.url).href;
+  const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
+    import assert from "node:assert/strict";
+    import { createCodexAppServerDriver } from ${JSON.stringify(moduleUrl)};
+    const driver = createCodexAppServerDriver({ config: { codex: {
+      bin: process.execPath, home: process.cwd(), wsUrl: ${JSON.stringify(wsUrl)}
+    } } });
+    try {
+      const health = await driver.health();
+      assert.equal(health.ok, true, health.detail);
+      assert.equal(health.transport, "ws");
+    } finally {
+      await driver.shutdown();
+    }
+  `], { cwd: workspace, encoding: "utf8", timeout: 19_000, windowsHide: true });
+  assert.equal(child.error, undefined);
+  assert.equal(child.status, 0, child.stderr);
+  const response = await fetch(baseUrl + "/probe-count");
+  assert.ok(Number(await response.text()) >= 2, "detached mock survives shutdown after readiness polling");
 });
 
 test("built-in workers load independently and selection validates the configured default", async () => {

@@ -11,6 +11,7 @@
   "auditEffectiveConfig": true,
   "codex": {
     "bin": "",
+    "wsUrl": "",
     "sandbox": "workspace-write",
     "approvalPolicy": "on-request",
     "approvalsReviewer": "user",

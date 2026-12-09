@@ -30,6 +30,8 @@
 | Key | Default | Description |
 |---|---|---|
 | `bin` | `""` | Optional explicit path to `codex` / `codex.exe`. When empty, resolved via `CODEX_CLI_PATH` or newest `%LOCALAPPDATA%\OpenAI\Codex\bin\*\codex.exe`. |
+| `wsUrl` | `""` | Shared WebSocket `codex app-server` endpoint (`A2A_CODEX_WS_URL`, e.g. `ws://127.0.0.1:<PORT>` for Codex Desktop live sync); empty uses `--stdio`. |
+| `wsTaskProfile` | — | Profile owning the Windows Scheduled Task (`A2A-Codex-Shared-AppServer-<SID>`) provisioned by `--shared-ws` (`--no-shared-ws` removes it). |
 | `sandbox` | `"workspace-write"` | Default sandbox (`"workspace-write"` or `"read-only"`). |
 | `approvalPolicy` | `"on-request"` | `"on-request"`, `"untrusted"`, or `"never"`. |
 | `approvalsReviewer` | `"user"` | Routes escalated approvals back through `a2a-core`. |

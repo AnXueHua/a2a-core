@@ -57,6 +57,8 @@ export function loadConfig(overrides = {}) {
     fileCfg.auditEffectiveConfig ??
     fileCfg.codex?.auditEffectiveConfig ??
     true;
+  const codexWsUrl = String(overrides.codexWsUrl ?? process.env.A2A_CODEX_WS_URL ??
+    fileCfg.A2A_CODEX_WS_URL ?? fileCfg.codex?.wsUrl ?? "").trim();
 
   return {
     workerDrivers,
@@ -78,6 +80,8 @@ export function loadConfig(overrides = {}) {
       ...(fileCfg.codex || {}),
       auditEffectiveConfig,
       bin: overrides.codexBin || process.env.A2A_CODEX_BIN || fileCfg.codex?.bin || "",
+      wsUrl: codexWsUrl,
+      wsTaskProfile: codexWsUrl === fileCfg.codex?.wsUrl ? fileCfg.codex?.wsTaskProfile : undefined,
       home: codexHome,
       sandbox: overrides.codexSandbox || fileCfg.codex?.sandbox || "workspace-write",
       approvalPolicy: overrides.codexApprovalPolicy || fileCfg.codex?.approvalPolicy || "on-request",

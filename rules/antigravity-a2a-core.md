@@ -13,7 +13,7 @@ Applies when collaborating on software development with **B-side (Codex)** via t
 
 ## 2. B-Side Model & Effort Governance (Mandatory)
 
-1. **Confirm at session start:** Before sending the first task on a `session_key`, call `a2a_session(action="inspect", cwd=..., session_key=...)` to read B-side's available models and current B-side setting (`b_state`). Present B-side's current model/effort plus your complexity-matched recommendation and **ask the user to confirm** before calling `a2a_session(action="configure", ...)` and `a2a_task_send`.
+1. **Confirm at session start:** Before dispatching, call `a2a_session(action="inspect", cwd=...)` to read B-side's model settings (`b_state`) and recent conversation history (`workspace_sessions`). For related work, prefer a session with a `native_session_id` and no `active_task_id`. Inspect that specific `session_key` to check its current model/effort and whether it is active in B-side UI. In the same `ask_question` popup (or confirmation prompt), present the current model/effort, your recommendation for this task, and the choice to reuse the specific eligible `session_key` to preserve context or start a new session. If no session is suitable, recommend a new one. Use the confirmed key and settings for `a2a_session(action="configure", ...)` and `a2a_task_send`.
 2. **Allow interactive changes & respect direct B-side changes:**
    - If the user asks in chat to change B-side's model or effort, call `a2a_session(action="configure", ...)` immediately (note that active turns finish first unless the user asks to cancel and resend).
    - If `a2a_session(inspect)` shows `b_changed_externally: true`, the user updated B-side directly: adopt and report that setting instead of silently overriding it.

@@ -5,7 +5,7 @@
 | Tool | Required Args | Optional Args | Purpose |
 |---|---|---|---|
 | `a2a_card` | — | — | List healthy loaded `WorkerDriver`s, capabilities, account/rate-limit status, and limits. |
-| `a2a_session` | `action` (`inspect` \| `configure`), `cwd` | `driver`, `session_key`, `model`, `effort`, `confirmed_by_user` | Inspect B-side models/config/thread status, or confirm/update `(model, effort)` for a `session_key`. |
+| `a2a_session` | `action` (`inspect` \| `configure`), `cwd` | `driver`, `session_key`, `model`, `effort`, `confirmed_by_user` | Inspect B-side models/config/thread status and `workspace_sessions`, or confirm/update `(model, effort)` for a `session_key`. |
 | `a2a_task_send` | `cwd`, `instruction`, `idempotency_key` | `driver`, `context`, `session_key`, `model`, `effort`, `sandbox`, `approval_policy` | Submit a durable task (idempotent, worktree-serialized). |
 | `a2a_task_steer` | `task_id`, `expected_turn_id`, `instruction`, `idempotency_key` | — | Inject guidance into an active `WORKING` turn without creating a new turn or changing model/effort/sandbox. |
 | `a2a_task_get` | `task_id` | — | Non-blocking snapshot (`state`, `pending_input`, `pending_nonblocking_asks`, `plan`, `diff_summary`, `workspace_diff`, `test_runs`, `outcome`). |
@@ -18,7 +18,7 @@
 
 ## Standard A-Side Workflow
 
-1. **Session Start:** Call `a2a_session(action="inspect", cwd, session_key)` to check available models and B-side state, confirm `(model, effort)` with the user, then call `a2a_session(action="configure", ...)`.
+1. **Session Start:** Call `a2a_session(action="inspect", cwd, session_key)` to check `workspace_sessions` (for reusable prior sessions), available models, and B-side state, confirm session choice and `(model, effort)` with the user, then call `a2a_session(action="configure", ...)`.
 2. **Dispatch:** Call `a2a_task_send(...)` with a unique `idempotency_key` (`>= 8` chars).
 3. **Wait & Feedback Loop:** Poll `a2a_task_wait(task_id, wait_ms=45000)`:
    - On `INPUT_REQUIRED` (or `pending_nonblocking_asks`), reply autonomously via `a2a_task_reply(task_id, ask_id, ...)` only when settled by the agreed spec/safe workspace scope; otherwise ask the user first.
