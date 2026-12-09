@@ -2,6 +2,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 
+// Limit previews to 160 code points, including the ellipsis, without splitting surrogate pairs.
+function compactTaskPreview(value) {
+  if (typeof value !== "string") return null;
+  const line = value.replace(/\s+/g, " ").trim();
+  const characters = Array.from(line);
+  return characters.length > 160 ? characters.slice(0, 157).join("") + "..." : line || null;
+}
+
 export function openLedger(dbPath) {
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const db = new DatabaseSync(dbPath);
@@ -327,9 +335,10 @@ export function openLedger(dbPath) {
 
     // Sessions are keyed by canonical cwd. Tasks serialize by worktree, which can contain several cwds.
     listSessionsForWorkspace(driver, workspaceKey, taskWorkspaceKey = workspaceKey) {
-      return db.prepare(`
+      const rows = db.prepare(`
         SELECT s.session_key, s.native_session_id, s.configured_model, s.configured_effort,
-               s.updated_at, t.task_id AS active_task_id, t.state AS active_task_state
+               s.updated_at, t.task_id AS active_task_id, t.state AS active_task_state,
+               latest.state AS last_task_state, latest.instruction, latest.outcome_json, latest.last_message
         FROM sessions s
         LEFT JOIN tasks t ON t.task_id = (
           SELECT task_id FROM tasks
@@ -337,9 +346,29 @@ export function openLedger(dbPath) {
             AND state IN ('STARTING', 'WORKING', 'INPUT_REQUIRED', 'CANCEL_REQUESTED')
           ORDER BY created_at ASC, task_id ASC LIMIT 1
         )
+        LEFT JOIN tasks latest ON latest.task_id = (
+          SELECT task_id FROM tasks
+          WHERE driver = s.driver AND workspace_key = ? AND session_key = s.session_key
+          ORDER BY created_at DESC, task_id DESC LIMIT 1
+        )
         WHERE s.driver = ? AND s.workspace_key = ?
         ORDER BY s.updated_at DESC, s.session_key ASC
-      `).all(taskWorkspaceKey, driver, workspaceKey);
+      `).all(taskWorkspaceKey, taskWorkspaceKey, driver, workspaceKey);
+      return rows.map(({ instruction, outcome_json, last_message, ...session }) => {
+        let summary;
+        if (outcome_json) {
+          try {
+            summary = JSON.parse(outcome_json)?.summary;
+          } catch {
+            // A malformed outcome still allows a preview of the last worker message.
+          }
+        }
+        return {
+          ...session,
+          last_task_instruction: compactTaskPreview(instruction),
+          last_task_summary: compactTaskPreview(summary) ?? compactTaskPreview(last_message),
+        };
+      });
     },
 
     insertAsk(ask) {

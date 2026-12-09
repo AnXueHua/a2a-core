@@ -537,6 +537,7 @@ test("7. MCP stdio adapter exposes all 9 tools and handles initialize/tools/list
   // This fixture represents A-side even when npm test itself is delegated by A2A.
   delete env.A2A_WORKER_ROLE;
   const child = spawn(process.execPath, [mcpPath], { cwd: workspace, env, stdio: ["pipe", "pipe", "pipe"] });
+  const closed = new Promise((resolve) => child.once("close", resolve));
   try {
     const responses = [];
     const ready = new Promise((resolve, reject) => {
@@ -558,6 +559,7 @@ test("7. MCP stdio adapter exposes all 9 tools and handles initialize/tools/list
     assert.ok(list.result.tools.some((t) => t.name === "a2a_task_steer"));
   } finally {
     child.kill();
+    await closed;
   }
 });
 
@@ -937,7 +939,7 @@ test("shared WebSocket setup previews both directions without starting a worker 
   assert.deepEqual(fs.readdirSync(context.workspace), []);
 });
 
-test("session inspection lists recent sessions in the given cwd and reports worktree task blockers", async () => {
+test("session inspection reports worktree task blockers and compact latest-task previews", async () => {
   const { engine, ledger, repoA, repoB, cleanup } = makeTempSetup();
   try {
     engine.registerDriver(createFakeDriver("codex"));
@@ -947,7 +949,8 @@ test("session inspection lists recent sessions in the given cwd and reports work
     const { cwdKey, workspaceKey } = validateWorkspaceCwd(subdir);
     assert.notEqual(cwdKey, workspaceKey);
     for (const [driver, cwd, key, updatedAt] of [
-      ["codex", subdir, "older", 100],
+      ["codex", subdir, "a2a-core-ws-sync", 100],
+      ["codex", subdir, "configured-only", 150],
       ["codex", subdir, "newer", 200],
       ["codex", repoA, "root-only", 300],
       ["codex", repoB, "other-worktree", 400],
@@ -955,14 +958,23 @@ test("session inspection lists recent sessions in the given cwd and reports work
     ]) {
       ledger.upsertSession({
         driver, cwd, workspace_key: validateWorkspaceCwd(cwd).cwdKey, session_key: key,
-        native_session_id: "native-" + key, configured_model: "gpt-6.2-sol", configured_effort: "low",
+        native_session_id: key === "configured-only" ? "" : "native-" + key,
+        configured_model: "gpt-6.2-sol", configured_effort: "low", confirmed_by_user: 1,
         created_at: updatedAt, updated_at: updatedAt,
       });
     }
-    for (const [sessionKey, state] of [["older", "COMPLETED"], ["newer", "INPUT_REQUIRED"]]) {
+    for (const task of [
+      { task_id: "task-completed-a", session_key: "a2a-core-ws-sync", created_at: 1, updated_at: 3,
+        state: "FAILED", instruction: "Earlier task with the same creation time" },
+      { task_id: "task-completed-z", session_key: "a2a-core-ws-sync", created_at: 1, updated_at: 2,
+        state: "COMPLETED", instruction: "  Review\n\tWS " + "x".repeat(180),
+        outcome_json: JSON.stringify({ summary: "  Passed\r\n\t" + "🙂".repeat(180) }), last_message: "Raw worker output" },
+      { task_id: "task-newer", session_key: "newer", created_at: 1, updated_at: 1,
+        state: "INPUT_REQUIRED", instruction: " Await\n   approval ",
+        outcome_json: '{"summary":', last_message: "  Pending\r\n\tuser approval  " },
+    ]) {
       ledger.insertTask({
-        task_id: "task-" + sessionKey, driver: "codex", session_key: sessionKey, cwd: subdir,
-        workspace_key: workspaceKey, instruction: "test", state, created_at: 1, updated_at: 1,
+        driver: "codex", cwd: subdir, workspace_key: workspaceKey, ...task,
       });
     }
     const result = await engine.sessionInspect({ cwd: subdir });
@@ -970,9 +982,15 @@ test("session inspection lists recent sessions in the given cwd and reports work
     assert.ok("b_state" in result);
     assert.deepEqual(result.workspace_sessions.map((row) => ({ ...row })), [
       { session_key: "newer", native_session_id: "native-newer", configured_model: "gpt-6.2-sol", configured_effort: "low",
-        updated_at: 200, active_task_id: "task-newer", active_task_state: "INPUT_REQUIRED" },
-      { session_key: "older", native_session_id: "native-older", configured_model: "gpt-6.2-sol", configured_effort: "low",
-        updated_at: 100, active_task_id: null, active_task_state: null },
+        updated_at: 200, active_task_id: "task-newer", active_task_state: "INPUT_REQUIRED",
+        last_task_state: "INPUT_REQUIRED", last_task_instruction: "Await approval", last_task_summary: "Pending user approval" },
+      { session_key: "configured-only", native_session_id: "", configured_model: "gpt-6.2-sol", configured_effort: "low",
+        updated_at: 150, active_task_id: null, active_task_state: null,
+        last_task_state: null, last_task_instruction: null, last_task_summary: null },
+      { session_key: "a2a-core-ws-sync", native_session_id: "native-a2a-core-ws-sync", configured_model: "gpt-6.2-sol", configured_effort: "low",
+        updated_at: 100, active_task_id: null, active_task_state: null,
+        last_task_state: "COMPLETED", last_task_instruction: "Review WS " + "x".repeat(147) + "...",
+        last_task_summary: "Passed " + "🙂".repeat(150) + "..." },
     ]);
   } finally {
     cleanup();
