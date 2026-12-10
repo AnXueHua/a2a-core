@@ -2,13 +2,22 @@ import crypto from "node:crypto";
 import { readFile, realpath } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import { A2AError } from "../core/constants.mjs";
+import { createDshCliDriver } from "./dsh-cli.mjs";
 
 const ROUTE = "/integrations/dsh-a2a";
 const TERMINAL = new Set(["COMPLETED", "FAILED", "CANCELED", "REJECTED"]);
 
+/** Select the local CLI unless an explicit or fully configured Desktop bridge is requested. */
 export function createDshDriver({ config, logger = console }) {
   const portFile = config.dsh?.portFile || process.env.A2A_DSH_PORT_FILE;
   const tokenFile = config.dsh?.tokenFile || process.env.A2A_DSH_TOKEN_FILE;
+  const transport = config.dsh?.transport ?? "auto";
+  if (!["auto", "bridge", "cli"].includes(transport)) {
+    throw new A2AError("invalid_dsh_transport", "DSH transport must be auto, bridge, or cli");
+  }
+  if (transport === "cli" || (transport === "auto" && !(portFile && tokenFile))) {
+    return createDshCliDriver({ config, logger });
+  }
   const active = new Map();
   const shutdown = new AbortController();
   let card;
@@ -50,25 +59,44 @@ export function createDshDriver({ config, logger = console }) {
     if (result.name !== "dsh-a2a" || result.host !== "dsh-desktop") {
       throw new A2AError("dsh_identity_mismatch", "Unexpected authenticated DSH capability response");
     }
-    const worker = result.worker;
-    if (worker?.permission_preset !== "workspace-write" || !worker.workspace?.path ||
-        !(worker.approval_policy === "never" || (worker.approval_policy === "ask" && worker.answerer?.approvals))) {
-      throw new A2AError("dsh_unsafe_worker", "Configure the DSH bridge for an explicit workspace, workspace-write, and either never or ask with its approval answerer enabled");
+    const worker = result.worker ?? {};
+    const sandboxes = config.auditEffectiveConfig === false
+      ? ["read-only", "workspace-write", "danger-full-access"]
+      : ["read-only", "workspace-write"];
+    if (!sandboxes.includes(worker.permission_preset) || (!worker.dynamic_cwd && !worker.workspace?.path) ||
+        !(worker.approval_policy === "never" || (worker.approval_policy === "ask" &&
+          (config.auditEffectiveConfig === false || worker.answerer?.approvals)))) {
+      throw new A2AError("dsh_unsafe_worker", "Configure a DSH bridge workspace and supported sandbox and approval settings");
     }
     card = result;
     return result;
   }
 
-  async function verifyWorkspace(cwd) {
+  // Legacy bridges bind the worker to one directory. Only a bridge that
+  // advertises per-task cwd can safely receive a different workspace.
+  async function verifyWorkspace(cwd, options) {
     const result = await probe();
-    const [actual, expected] = await Promise.all([realpath(result.worker.workspace.path), realpath(cwd)]);
-    const key = (value) => process.platform === "win32" ? value.toLowerCase() : value;
-    if (key(actual) !== key(expected)) {
-      throw new A2AError("dsh_workspace_mismatch", "Task cwd must match the workspace configured in the DSH desktop plugin");
+    const worker = result.worker;
+    if (!worker.dynamic_cwd) {
+      const [actual, expected] = await Promise.all([realpath(worker.workspace.path), realpath(cwd)]);
+      const key = (value) => process.platform === "win32" ? value.toLowerCase() : value;
+      if (key(actual) !== key(expected)) {
+        throw new A2AError("dsh_workspace_mismatch", "Task cwd must match the workspace configured in the DSH desktop plugin");
+      }
+    }
+    if (options?.sandbox && options.sandbox !== worker.permission_preset &&
+        !(config.auditEffectiveConfig === false && options.sandbox === "workspace-write" &&
+          worker.permission_preset === "danger-full-access")) {
+      throw new A2AError("dsh_unsupported_sandbox", "The requested sandbox does not match the DSH desktop plugin");
+    }
+    if (config.auditEffectiveConfig !== false && options?.approvalPolicy === "never" && worker.approval_policy !== "never") {
+      throw new A2AError("dsh_approval_mismatch", "The DSH desktop plugin is configured to ask for approvals");
     }
     return result;
   }
 
+  // Transport errors leave the turn running in Desktop, so keep polling
+  // without releasing its worktree until the bridge reports a terminal state.
   async function follow(entry) {
     let ask;
     const started = Date.now();
@@ -83,6 +111,7 @@ export function createDshDriver({ config, logger = console }) {
         });
         if (status) {
           entry.unreachable = false;
+          entry.terminal = TERMINAL.has(status.state);
           const pending = status.state === "INPUT_REQUIRED" ? status.pending_input : null;
           if (pending && !pending.live && !entry.interruptRequested) {
             entry.needsHuman = true;
@@ -96,12 +125,13 @@ export function createDshDriver({ config, logger = console }) {
             await entry.emit({ type: "turn.request_resolved", nativeRequestId: ask.id });
             entry.ask = ask = undefined;
           }
-          if (TERMINAL.has(status.state)) {
+          if (entry.terminal) {
+            const summary = status.outcome && typeof status.outcome === "object" ? status.outcome : status.result_summary;
             await entry.emit({
               type: "turn.completed",
               status: status.state === "CANCELED" ? "interrupted" :
                 status.state === "COMPLETED" && !entry.needsHuman ? "completed" : "failed",
-              lastMessage: typeof status.result_summary === "string" ? status.result_summary : JSON.stringify(status.result_summary ?? {}),
+              lastMessage: typeof summary === "string" ? summary : JSON.stringify(summary ?? {}),
               error: entry.needsHuman ? "dsh_unanswered_clarification" : status.error_reason ?? undefined,
               durationMs: Date.now() - started,
             });
@@ -120,7 +150,7 @@ export function createDshDriver({ config, logger = console }) {
               turnId: entry.remoteTaskId,
               requestRef: { taskId: entry.taskId, askId: ask.id },
               payload: approval ? {
-                approval: { reason: pending.reason ?? null, tool_name: pending.tool_name ?? null, available_decisions: ["decline", "cancel"] },
+                approval: { reason: pending.reason ?? null, tool_name: pending.tool_name ?? null, available_decisions: ["accept", "decline", "cancel"] },
                 requires_human: true,
               } : {
                 questions,
@@ -136,7 +166,7 @@ export function createDshDriver({ config, logger = console }) {
         logger.warn?.("DSH worker status is unavailable; inspect the DSH bridge before submitting again.");
       }
     } finally {
-      active.delete(entry.taskId);
+      if (active.get(entry.taskId) === entry) active.delete(entry.taskId);
     }
   }
 
@@ -148,39 +178,47 @@ export function createDshDriver({ config, logger = console }) {
       sessionResume: true,
       turnSteer: false,
       sharedWorkspace: true,
+      get structuredTurnOutcome() { return Boolean(card?.worker?.structured_outcome); },
     },
 
     async health() {
       try {
         const result = await probe();
-        return { ok: true, authOk: true, version: result.version };
+        return { ok: true, authOk: true, version: result.version, transport: "bridge" };
       } catch (error) {
         return { ok: false, authOk: false, detail: error.message };
       }
     },
 
-    async ensureSession({ existingSessionId, cwd, options }) {
-      await verifyWorkspace(cwd);
-      if (options?.sandbox && options.sandbox !== "workspace-write") {
-        throw new A2AError("dsh_unsupported_sandbox", "The DSH desktop plugin uses a fixed workspace-write sandbox");
-      }
-      if (options?.approvalPolicy === "never" && card.worker.approval_policy !== "never") {
-        throw new A2AError("dsh_approval_mismatch", "The DSH desktop plugin is configured to ask for approvals");
-      }
+    async inspectBState({ nativeSessionId = "", cwd } = {}) {
+      const result = await probe();
+      const details = result.features?.includes("session.inspect")
+        ? await rpc("dsh.session.inspect", { session_key: nativeSessionId, cwd }, 5_000)
+        : {};
       return {
-        nativeSessionId: existingSessionId || "a2a-" + crypto.randomUUID(),
-        reused: Boolean(existingSessionId),
-        effectiveConfig: { cwd, sandbox: "workspace-write", approvalPolicy: card.worker.approval_policy },
+        ok: true, authOk: true, transport: "bridge", version: result.version,
+        sandbox: result.worker.permission_preset, approvalPolicy: result.worker.approval_policy,
+        ...details, models: details.models ?? result.models ?? result.worker.models ?? [],
       };
     },
 
-    async startTurn({ taskId, nativeSessionId, instruction, context, cwd, emit }) {
-      await verifyWorkspace(cwd);
+    async ensureSession({ existingSessionId, cwd, options }) {
+      const { worker } = await verifyWorkspace(cwd, options);
+      return {
+        nativeSessionId: existingSessionId || "a2a-" + crypto.randomUUID(),
+        reused: Boolean(existingSessionId),
+        effectiveConfig: { cwd, sandbox: worker.permission_preset, approvalPolicy: worker.approval_policy },
+      };
+    },
+
+    async startTurn({ taskId, nativeSessionId, instruction, context, cwd, options, emit }) {
+      const { worker } = await verifyWorkspace(cwd, options);
       const submission = await rpc("dsh.task.send", {
         instruction,
         context: [context, "If a coordinator question expires without an answer, stop and report the unresolved requirement."].filter(Boolean).join("\n\n"),
         session_key: nativeSessionId,
         idempotency_key: "a2a-" + taskId,
+        ...(worker.dynamic_cwd ? { cwd } : {}),
       }, 60_000);
       if (!submission.task_id || submission.digest_match === false) {
         throw new A2AError("dsh_submission_conflict", "DSH did not accept the requested task digest");
@@ -200,10 +238,7 @@ export function createDshDriver({ config, logger = console }) {
       let params;
       const ask = entry.ask;
       if (ask.approval) {
-        if (!["decline", "cancel"].includes(reply.decision)) {
-          throw new A2AError("dsh_approval_denied", "The legacy bridge does not expose enough scope to approve escalation");
-        }
-        params = { text: "reject" };
+        params = { text: ["accept", "acceptForSession"].includes(reply.decision) ? "approve" : "reject" };
       } else {
         params = { answers: ask.questions.map((question) => {
           const values = reply.answers?.[question.id]?.answers ?? [];
@@ -224,7 +259,8 @@ export function createDshDriver({ config, logger = console }) {
     },
 
     async interruptTurn({ taskId, nativeTurnId }) {
-      const turnId = active.get(taskId)?.remoteTaskId;
+      const entry = active.get(taskId);
+      const turnId = entry?.terminal ? null : entry?.remoteTaskId;
       if (!turnId || (nativeTurnId && nativeTurnId !== turnId)) return { accepted: false };
       const result = await rpc("dsh.task.cancel", { task_id: turnId });
       return { accepted: result.cancel_accepted === true || result.cancel === "dropped_from_queue" };
@@ -237,7 +273,7 @@ export function createDshDriver({ config, logger = console }) {
     },
 
     async shutdown() {
-      await Promise.allSettled([...active.values()].map((entry) =>
+      await Promise.allSettled([...active.values()].filter((entry) => !entry.terminal).map((entry) =>
         rpc("dsh.task.cancel", { task_id: entry.remoteTaskId }, 5_000)));
       shutdown.abort();
     },

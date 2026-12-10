@@ -1,42 +1,13 @@
 import { spawn } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
-import { createServer } from "node:http";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { A2AError } from "../core/constants.mjs";
 import { normalizePathKey } from "../config.mjs";
+import { ASK_COORDINATOR_TOOL, coordinatorAskEvent, createCoordinatorMcp } from "./coordinator-mcp.mjs";
 import { recoverSharedWs } from "../codex-shared-ws.mjs";
-
-const ASK_COORDINATOR_TOOL = {
-  type: "function",
-  name: "ask_coordinator",
-  description:
-    "Pause this turn and ask the coordinator (Antigravity) / human user a blocking question when specification ambiguity or two valid implementation choices would alter agreed acceptance behavior.",
-  inputSchema: {
-    type: "object",
-    additionalProperties: false,
-    properties: {
-      question: { type: "string", description: "Clear question describing the ambiguity and why it changes acceptance behavior." },
-      header: { type: "string", description: "Short topic header (<= 30 chars)." },
-      options: {
-        type: "array",
-        items: {
-          type: "object",
-          additionalProperties: false,
-          properties: {
-            label: { type: "string" },
-            description: { type: "string" },
-          },
-          required: ["label", "description"],
-        },
-      },
-      allow_other: { type: "boolean" },
-    },
-    required: ["question"],
-  },
-};
 
 const TURN_OUTPUT_SCHEMA = {
   type: "object",
@@ -177,27 +148,9 @@ export function createCodexAppServerDriver({ config, logger = console }) {
   const threadWarnings = new Map(); // threadId -> string[]
   let supportsDynamicTools = true;
   let confirmedDynamicTools = false;
-  let coordinatorServer;
-  const coordinatorRoutes = new Map();
 
-  function emitCoordinatorAsk(active, base, args = {}) {
-    const q = {
-      id: "ask_coordinator",
-      header: String(args.header || "Codex question"),
-      question: String(args.question || ""),
-      options: Array.isArray(args.options) ? args.options : [],
-      allow_other: args.allow_other !== false,
-    };
-    emitPendingRequest(active, {
-      type: "turn.pending_request",
-      ...base,
-      kind: "ask_coordinator",
-      isBlocking: true,
-      payload: {
-        questions: [q],
-        reply_hint: "Call a2a_task_reply(task_id, ask_id, text=...) to answer and resume this turn.",
-      },
-    });
+  function emitCoordinatorAsk(active, base, args) {
+    emitPendingRequest(active, coordinatorAskEvent(base, args, "Codex question"));
   }
 
   // Only requests forwarded to the engine may resolve an ask on this connection.
@@ -206,95 +159,25 @@ export function createCodexAppServerDriver({ config, logger = console }) {
     void active.emit(event);
   }
 
-  async function handleCoordinatorHttp(req, res) {
-    const route = coordinatorRoutes.get(req.url);
-    if (!route || req.method !== "POST") {
-      res.writeHead(route ? 405 : 404).end();
-      return;
-    }
-    let raw = "";
-    for await (const chunk of req) {
-      raw += chunk;
-      if (raw.length > 64 * 1024) {
-        res.writeHead(413).end();
-        return;
-      }
-    }
-    const m = JSON.parse(raw);
-    const respond = (result) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
-      jsonrpc: "2.0", id: m.id, result,
-    }));
-    if (m.id === undefined) {
-      res.writeHead(202).end();
-    } else if (m.method === "initialize") {
-      respond({ protocolVersion: m.params?.protocolVersion || "2025-03-26", serverInfo: { name: "a2a-coordinator", version: "1" }, capabilities: { tools: {} } });
-    } else if (m.method === "ping") {
-      respond({});
-    } else if (m.method === "tools/list") {
-      const { name, description, inputSchema } = ASK_COORDINATOR_TOOL;
-      respond({ tools: [{ name, description, inputSchema }] });
-    } else if (m.method === "tools/call" && m.params?.name === ASK_COORDINATOR_TOOL.name) {
+  const coordinator = createCoordinatorMcp({
+    onAsk({ route, id, args, reply, onClose }) {
       const threadId = route.threadId;
       const active = activeByThread.get(threadId);
-      const args = m.params?.arguments;
-      if (!active || typeof args?.question !== "string" || !args.question.trim()) {
-        respond({ content: [{ type: "text", text: "A blocking question requires an active worker turn and a question." }], isError: true });
-        return;
-      }
-      const id = `mcp-${randomUUID()}`;
+      if (!active) return false;
       const gen = connGen;
-      res.once("close", () => {
-        if (active.pendingRequests.delete(id) && !res.writableEnded) {
+      onClose((replied) => {
+        if (active.pendingRequests.delete(id) && !replied) {
           void active.emit({ type: "turn.request_resolved", nativeRequestId: id, connGen: gen });
         }
       });
       emitCoordinatorAsk(active, {
         nativeSessionId: threadId, turnId: active.turnId, nativeRequestId: id, connGen: gen,
-        requestRef: {
-          id, connGen: gen,
-          mcpReply(reply) {
-            if (res.destroyed || res.writableEnded) throw new A2AError("ask_stale", "Coordinator MCP request ended");
-            respond({ content: [{ type: "text", text: String(reply.text ?? "") }], isError: reply.success === false });
-          },
-        },
+        requestRef: { id, connGen: gen, mcpReply: reply },
       }, args);
-    } else {
-      res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({
-        jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "unsupported coordinator method" },
-      }));
-    }
-  }
-
-  async function coordinatorConfig() {
-    if (!coordinatorServer) {
-      const server = createServer((req, res) => {
-        void handleCoordinatorHttp(req, res).catch(() => {
-          if (!res.headersSent) res.writeHead(400).end();
-          else res.destroy();
-        });
-      });
-      await new Promise((resolve, reject) => {
-        server.once("error", reject);
-        server.listen(0, "127.0.0.1", resolve);
-      });
-      server.unref();
-      coordinatorServer = server;
-    }
-    const routePath = `/${randomUUID()}`;
-    const route = { threadId: "" };
-    coordinatorRoutes.set(routePath, route);
-    return {
-      routePath,
-      route,
-      config: {
-        "mcp_servers.a2a_coordinator": {
-          url: `http://127.0.0.1:${coordinatorServer.address().port}${routePath}`,
-          tool_timeout_sec: Math.ceil(config.answererTimeoutMs / 1000) + 15,
-          required: true,
-        },
-      },
-    };
-  }
+      return true;
+    },
+  });
+  const coordinatorRoutes = coordinator.routes;
 
   // The shared server also serves Desktop. Apply worker-specific settings to its threads only.
   function workerOverrides() {
@@ -602,8 +485,7 @@ export function createCodexAppServerDriver({ config, logger = console }) {
   function onDisconnect(code, signal) {
     const deadGen = connGen++;
     threadWarnings.clear();
-    coordinatorRoutes.clear();
-    coordinatorServer?.closeAllConnections();
+    coordinator.clear();
     for (const [id, entry] of pendingRpc) {
       clearTimeout(entry.timer);
       pendingRpc.delete(id);
@@ -943,8 +825,15 @@ export function createCodexAppServerDriver({ config, logger = console }) {
       }
 
       const useCoordinatorMcp = async () => {
-        const endpoint = await coordinatorConfig();
-        params.config = { ...params.config, ...endpoint.config };
+        const endpoint = await coordinator.open();
+        params.config = {
+          ...params.config,
+          "mcp_servers.a2a_coordinator": {
+            url: endpoint.url,
+            tool_timeout_sec: Math.ceil(config.answererTimeoutMs / 1000) + 15,
+            required: true,
+          },
+        };
         try {
           const result = await rpcCall(method, params);
           if (!result?.thread?.id) throw new A2AError("worker_thread_missing", "Codex returned no worker thread");
@@ -1098,10 +987,7 @@ export function createCodexAppServerDriver({ config, logger = console }) {
     async shutdown() {
       connectAbort?.abort();
       closeConnection();
-      coordinatorServer?.closeAllConnections();
-      coordinatorServer?.close();
-      coordinatorServer = null;
-      coordinatorRoutes.clear();
+      await coordinator.close();
       await connectPromise?.catch(() => {});
     },
   };

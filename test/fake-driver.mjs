@@ -39,10 +39,10 @@ export function createFakeDriver(name = "codex", opts = {}) {
       return {
         b_config: bConfig,
         b_thread: nativeSessionId ? sessions.get(nativeSessionId) || null : null,
-        models: [
+        models: opts.models ?? (name === "codex" ? [
           { id: "gpt-6.2-sol", defaultReasoningEffort: "low", supportedReasoningEfforts: ["low", "medium", "high"] },
           { id: "gpt-6.2-astra", defaultReasoningEffort: "low", supportedReasoningEfforts: ["low", "medium", "high", "ultra"] },
-        ],
+        ] : []),
       };
     },
 

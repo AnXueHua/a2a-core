@@ -6,8 +6,9 @@ import { createServer } from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
+import { PassThrough } from "node:stream";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { startDaemon } from "../src/daemon.mjs";
 import { loadConfig } from "../src/config.mjs";
 import { installLeader } from "../src/install-leader.mjs";
@@ -19,6 +20,7 @@ import { auditEffectiveThreadSettings, createCodexAppServerDriver } from "../src
 import { captureWorkspaceStatus, diffWorkspaceSnapshots } from "../src/core/workspace.mjs";
 import { openLedger } from "../src/core/ledger.mjs";
 import { assertWorkerDriver } from "../src/drivers/driver.mjs";
+import { mountWorker } from "../src/dsh/a2a-dsh-worker.mjs";
 import { createFakeDriver } from "./fake-driver.mjs";
 
 function makeTempSetup() {
@@ -555,7 +557,9 @@ test("7. MCP stdio adapter exposes all 9 tools and handles initialize/tools/list
     const list = responses.find((r) => r.id === 2);
     assert.equal(init.result.serverInfo.name, "a2a-core");
     assert.equal(list.result.tools.length, 9);
-    assert.ok(list.result.tools.some((t) => t.name === "a2a_session"));
+    const effort = list.result.tools.find((tool) => tool.name === "a2a_session").inputSchema.properties.effort;
+    assert.equal(effort.type, "string");
+    assert.equal(effort.enum, undefined, "Effort choices come from the selected worker");
     assert.ok(list.result.tools.some((t) => t.name === "a2a_task_steer"));
   } finally {
     child.kill();
@@ -899,6 +903,20 @@ test("setup rejects invalid host, worker, and traversal profile without writing"
     assert.equal(result.status, 1);
     assert.match(result.stderr, /npm run setup|invalid profile/i);
   }
+  assert.deepEqual(fs.readdirSync(context.userHome), []);
+  assert.deepEqual(fs.readdirSync(context.workspace), []);
+});
+
+test("setup accepts DSH transport and worker paths in plan mode", (t) => {
+  const context = fixture(t);
+  const flags = ["--a", "antigravity", "--b", "dsh"];
+  const preview = runSetup(context, [...flags, "--worker-bin", process.execPath,
+    "--dsh-transport", "cli", "--dsh-port-file", path.join(context.root, "port"),
+    "--dsh-token-file", path.join(context.root, "token")]);
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.equal(JSON.parse(preview.stdout).worker, "dsh");
+  assert.match(runSetup(context, [...flags, "--dsh-transport", "unknown"]).stderr, /must be bridge, cli, or auto/);
+  assert.match(runSetup(context, ["--a", "dsh", "--b", "codex", "--dsh-transport", "bridge"]).stderr, /require --b dsh/);
   assert.deepEqual(fs.readdirSync(context.userHome), []);
   assert.deepEqual(fs.readdirSync(context.workspace), []);
 });
@@ -1367,4 +1385,844 @@ test("16. Setup --no-audit disables sandbox/approval/policy auditing while --aud
   const relaxedThread = auditEffectiveThreadSettings(relaxedCfg.codex, context.workspace, driftedThreadRes, "workspace-write", "on-request");
   assert.equal(relaxedThread.audited, false);
   assert.equal(relaxedThread.approvalPolicy, "never");
+});
+
+test("DSH Desktop driver supports legacy bridge approvals and manifest completion", { timeout: 12_000 }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "a2a-dsh-legacy-"));
+  const portFile = path.join(dir, "port");
+  const tokenFile = path.join(dir, "token");
+  const route = "/integrations/dsh-a2a";
+  const answers = [];
+  const decisions = ["accept", "acceptForSession", "decline", "cancel"];
+  const statuses = [
+    ...decisions.map((_, i) => ({ kind: "approval", live: true, call_id: String(i), reason: "Workspace tool" })),
+    { kind: "clarification", live: true, call_id: "q", questions: [{ id: "choice", question: "Select?", options: ["A", "B"] }] },
+  ];
+  const card = {
+    name: "dsh-a2a", host: "dsh-desktop", version: "legacy",
+    worker: {
+      workspace: { path: dir }, permission_preset: "danger-full-access", approval_policy: "ask",
+      answerer: { approvals: true, clarifications: true },
+    },
+  };
+  const server = createServer(async (req, res) => {
+    if (req.url === route + "/health") return res.end(JSON.stringify({ plugin: "dsh-a2a" }));
+    assert.equal(req.url, route + "/rpc");
+    assert.equal(req.headers.authorization, "Bearer legacy-token");
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    const { method, params } = JSON.parse(body);
+    let result;
+    switch (method) {
+      case "dsh.card": result = card; break;
+      case "dsh.task.send":
+        assert.equal(params.cwd, undefined);
+        result = { task_id: "remote-dsh-task" };
+        break;
+      case "dsh.task.get":
+        result = statuses[answers.length]
+          ? { state: "INPUT_REQUIRED", pending_input: statuses[answers.length] }
+          : { state: "COMPLETED", result_summary: { artifacts: ["result.txt"] } };
+        break;
+      case "dsh.task.reply":
+        answers.push(params);
+        result = { accepted: true };
+        break;
+      default: assert.fail("Unexpected bridge method " + method);
+    }
+    res.end(JSON.stringify({ result }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  fs.writeFileSync(portFile, String(server.address().port));
+  fs.writeFileSync(tokenFile, "legacy-token");
+  const config = { dsh: { transport: "bridge", portFile, tokenFile }, auditEffectiveConfig: false };
+  const driver = await loadWorkerDriver("dsh", config);
+  const audited = await loadWorkerDriver("dsh", { ...config, auditEffectiveConfig: true });
+  try {
+    assert.equal((await audited.health()).ok, false);
+    assert.equal((await driver.health()).transport, "bridge");
+    assert.deepEqual(await driver.inspectBState(), {
+      ok: true, authOk: true, transport: "bridge", version: "legacy",
+      sandbox: "danger-full-access", approvalPolicy: "ask", models: [],
+    });
+    const options = { sandbox: "workspace-write", approvalPolicy: "never" };
+    const session = await driver.ensureSession({ cwd: dir, options });
+    assert.equal(session.effectiveConfig.sandbox, "danger-full-access");
+    const { promise, resolve, reject } = Promise.withResolvers();
+    await driver.startTurn({
+      taskId: "local-dsh-task", nativeSessionId: session.nativeSessionId,
+      instruction: "Deliver an artifact.", cwd: dir, options,
+      async emit(event) {
+        try {
+          if (event.type === "turn.pending_request") {
+            const reply = event.kind === "command_approval" ? { decision: decisions[answers.length] } :
+              { answers: { choice: { answers: ["A", "custom"] } } };
+            if (event.kind === "command_approval") {
+              assert.deepEqual(event.payload.approval.available_decisions, ["accept", "decline", "cancel"]);
+            }
+            await driver.resolvePendingRequest({ taskId: "local-dsh-task", requestRef: event.requestRef, reply });
+          } else if (event.type === "turn.completed") resolve(event);
+        } catch (error) {
+          reject(error);
+        }
+      },
+    });
+    const result = await promise;
+    assert.equal(result.status, "completed");
+    assert.deepEqual(JSON.parse(result.lastMessage), { artifacts: ["result.txt"] });
+    assert.deepEqual(answers.map(({ text }) => text).slice(0, 4), ["approve", "approve", "reject", "reject"]);
+    assert.deepEqual(answers[4].answers, [{ id: "choice", selected: ["A"], custom: "custom" }]);
+  } finally {
+    await driver.shutdown();
+    await audited.shutdown();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("bundled DSH Desktop bridge dispatches distinct workspaces and returns a direct outcome", { timeout: 8_000 }, async () => {
+  const { default: plugin } = await import("../src/dsh/a2a-dsh-desktop-bridge.mjs");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "a2a-dsh-desktop-"));
+  const workspace = path.join(dir, "worktree");
+  fs.mkdirSync(workspace);
+  const handlers = new Map();
+  const signals = new Map();
+  const agents = new Map();
+  let dispose;
+  const calls = [];
+  const server = createServer((req, res) => handlers.get(req.url)(req, res));
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const portFile = path.join(dir, "port");
+  const tokenFile = path.join(dir, "token");
+  fs.writeFileSync(tokenFile, "desktop-test-token");
+  const outcome = { outcome: "done", summary: "Complete", questions: [], test_runs: [] };
+  plugin.apply({
+    agents,
+    webServer: {
+      port: server.address().port,
+      register({ path: route, handler }) { handlers.set(route, handler); return () => handlers.delete(route); },
+    },
+    on(name, listener) { signals.set(name, listener); },
+    effect(setup) { dispose = setup(); },
+    logger: console,
+    permissionPresets: { set(session, mode) { calls.push([session.header.cwd, mode]); } },
+    approval: { setPolicy(_agent, policy) { assert.equal(policy, "ask"); } },
+    sessionController: {
+      create({ sessionId, cwd }) {
+        const events = [];
+        agents.set(sessionId, {
+          status: "idle", events,
+          session: { id: sessionId, header: { cwd }, get seq() { return events.length; }, eventAt(i) { return events[i]; } },
+          whenIdle() { return this.idle; },
+        });
+        return {};
+      },
+      prompt({ sessionId }) {
+        const agent = agents.get(sessionId);
+        agent.status = "active";
+        agent.idle = (async () => {
+          const decision = await signals.get("approval/request")({ agent, reason: "Workspace change" }, () => assert.fail("Not forwarded"));
+          assert.equal(decision, "allowed-once");
+          agent.events.push({ type: "turn/start" },
+            { type: "assistant/message", data: { message: { content: [{ type: "text", text: JSON.stringify(outcome) }] } } },
+            { type: "turn/end", data: { reason: { kind: "completed" } } });
+          agent.status = "idle";
+        })();
+        return { accepted: true };
+      },
+      cancel() { return { accepted: true }; },
+    },
+  }, { tokenFile, portFile });
+  const driver = await loadWorkerDriver("dsh", { dsh: { portFile, tokenFile } });
+  try {
+    const session = await driver.ensureSession({ cwd: dir });
+
+    for (const [taskId, cwd] of [["one", dir], ["two", workspace], ["three", dir]]) {
+      const { promise, resolve, reject } = Promise.withResolvers();
+      await driver.startTurn({
+        taskId, nativeSessionId: session.nativeSessionId, cwd, instruction: "Finish this task.",
+        async emit(event) {
+          try {
+            if (event.type === "turn.pending_request") {
+              await driver.resolvePendingRequest({ taskId, requestRef: event.requestRef, reply: { decision: "accept" } });
+            } else if (event.type === "turn.completed") resolve(event);
+          } catch (error) {
+            reject(error);
+          }
+        },
+      });
+      const result = await promise;
+      assert.equal(result.status, "completed");
+      assert.deepEqual(JSON.parse(result.lastMessage), outcome);
+    }
+    assert.equal(driver.capabilities.structuredTurnOutcome, true);
+    assert.equal(agents.size, 2);
+    assert.deepEqual(calls, [[dir, "workspace-write"], [workspace, "workspace-write"], [dir, "workspace-write"]]);
+    assert.equal((await driver.inspectBState({ nativeSessionId: session.nativeSessionId, cwd: dir })).b_thread.status.type, "idle");
+  } finally {
+    await driver.shutdown();
+    dispose();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+
+
+test("sandbox, approval policy, and optional allowlists apply uniformly to workers", () => {
+  const config = loadConfig({
+    workerDrivers: ["antigravity", "codex", "dsh"],
+    auditEffectiveConfig: true,
+    antigravity: { sandbox: "read-only", allowedModels: ["agy-model"], allowedEfforts: ["low", "none"] },
+  });
+  for (const driver of config.workerDrivers) {
+    assert.throws(() => validateDriverPolicy(config, driver, { sandbox: "danger-full-access" }), { code: "policy_denied" });
+    assert.throws(() => validateDriverPolicy(config, driver, { approval_policy: "ask" }), { code: "policy_denied" });
+    assert.deepEqual(
+      validateDriverPolicy({ ...config, auditEffectiveConfig: false }, driver, {
+        model: "custom", effort: "custom", sandbox: "danger-full-access", approvalPolicy: "ask",
+      }),
+      { model: "custom", effort: "custom", sandbox: "danger-full-access", approvalPolicy: "ask" },
+    );
+  }
+  assert.throws(() => validateDriverPolicy(config, "antigravity", { model: "unknown" }), { code: "policy_denied" });
+  assert.throws(() => validateDriverPolicy(config, "antigravity", { effort: "high" }), { code: "policy_denied" });
+  assert.deepEqual(validateDriverPolicy(config, "antigravity", { model: "agy-model", effort: "none" }), {
+    model: "agy-model", effort: "none", sandbox: "read-only", approvalPolicy: "on-request",
+  });
+  assert.equal(validateDriverPolicy(config, "codex", { model: "new-codex-model" }).model, "new-codex-model");
+  assert.equal(validateDriverPolicy(config, "dsh", { model: "dynamic-dsh-model" }).model, "dynamic-dsh-model");
+});
+
+test("drivers with selectable models require confirmation and expose per-driver reuse summaries", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "a2a-tri-policy-"));
+  const cwd = path.join(root, "workspace");
+  fs.mkdirSync(cwd);
+  const config = loadConfig({
+    dataDir: root,
+    workerDrivers: ["antigravity", "codex", "dsh", "no-inspect", "no-models"],
+    requireSessionConfig: true,
+  });
+  const ledger = openLedger(config.dbPath);
+  const engine = createA2AEngine({ config, ledger });
+  t.after(async () => {
+    await engine.shutdown();
+    ledger.close();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const blocked = Promise.withResolvers();
+  const drivers = config.workerDrivers.map((name) => {
+    const models = name === "no-models" ? [] : [{ id: name + "-model" }];
+    const driver = createFakeDriver(name, {
+      models,
+      async onTurn({ instruction, emit }) {
+        if (instruction === "review antigravity hold") await blocked.promise;
+        await emit({
+          type: "turn.completed", status: "completed",
+          lastMessage: JSON.stringify({ outcome: "done", summary: `ok:${instruction}`, questions: [], test_runs: [] }),
+        });
+      },
+    });
+    if (name === "no-inspect") delete driver.inspectBState;
+    engine.registerDriver(driver);
+    return driver;
+  });
+  const submit = (driver, suffix, extra = {}) => engine.taskSend({
+    driver,
+    cwd,
+    session_key: "shared-key",
+    instruction: `review ${driver} ${suffix}`,
+    idempotency_key: `${driver}-${suffix}`,
+    ...extra,
+  });
+  const complete = async (sent) => {
+    const result = await engine.taskWait({ task_id: sent.task_id, wait_ms: 5000 });
+    assert.equal(result.state, "COMPLETED");
+    return result.native_session_id;
+  };
+  for (const driver of drivers.slice(0, 3)) {
+    const model = driver.name + "-model";
+    const effort = driver.name === "codex" ? "low" : "none";
+    await assert.rejects(submit(driver.name, "missing"), (error) =>
+      error.code === "session_model_unconfirmed" && error.details?.b_state?.models?.[0].id === model);
+    await engine.sessionConfigure({ driver: driver.name, cwd, session_key: "shared-key", model, effort, confirmed_by_user: false });
+    await assert.rejects(submit(driver.name, "unconfirmed"), { code: "session_model_unconfirmed" });
+    const configured = await engine.sessionConfigure({ driver: driver.name, cwd, session_key: "shared-key", model, effort });
+    assert.equal(configured.configured_effort, effort);
+    const first = await complete(await submit(driver.name, "first"));
+    assert.equal(await complete(await submit(driver.name, "second")), first);
+    assert.equal(driver.calls.startTurn[1].options.model, model);
+    const inspected = await engine.sessionInspect({ driver: driver.name, cwd, session_key: "shared-key" });
+    assert.deepEqual(inspected.workspace_sessions.map((session) => [
+      session.last_task_state, session.last_task_instruction, session.last_task_summary,
+    ]), [["COMPLETED", `review ${driver.name} second`, `ok:review ${driver.name} second`]]);
+  }
+  for (const driver of drivers.slice(3)) {
+    await complete(await submit(driver.name, "implicit"));
+    assert.equal(driver.calls.startTurn[0].options.model, "");
+  }
+
+  const active = await submit("antigravity", "hold");
+  let queued;
+  try {
+    queued = await submit("dsh", "queued");
+    assert.equal(queued.state, "QUEUED");
+    assert.equal(queued.behind_task_id, active.task_id);
+  } finally {
+    blocked.resolve();
+  }
+  await complete(active);
+  await complete(queued);
+});
+
+async function mockTriAgentStdio(kind, scenario) {
+  const { default: assert } = await import("node:assert/strict");
+  const { createInterface } = await import("node:readline");
+  const { readFileSync } = await import("node:fs");
+  const sessionId = kind + "-persistent-session";
+  const terminal = { outcome: "done", summary: "Worker finished", questions: [], test_runs: [] };
+  let promptId;
+  let mcp;
+  let activeTurn;
+  let nativeId = 0;
+  let loaded = false;
+  const replies = new Map();
+  const send = (message) => console.log(JSON.stringify({ jsonrpc: "2.0", ...message }));
+  const respond = (id, result) => send({ id, result });
+  const notify = (method, params) => send({ method, params });
+  const ask = (method, params) => new Promise((resolve) => {
+    const id = "server-" + ++nativeId;
+    replies.set(id, resolve);
+    send({ id, method, params });
+  });
+  const settle = (id, result) => {
+    const resolve = replies.get(id);
+    assert.ok(resolve, "Expected a matching native ask");
+    replies.delete(id);
+    resolve(result);
+  };
+  const update = (sessionUpdate, props) => notify("session/update", { sessionId, update: { sessionUpdate, ...props } });
+  const outcome = (result) => ({ outcome: result });
+  const options = [
+    { kind: "allow_once", optionId: "allow-one" },
+    { kind: "reject_once", optionId: "reject-one" },
+  ];
+  const state = {
+    sessionId,
+    models: { currentModelId: "agy-default-low", availableModels: [{ modelId: "agy-model-high", name: "AGY Model (High)" }] },
+    modes: { currentModeId: "default", availableModes: [{ id: "plan" }, { id: "default" }] },
+    configOptions: [
+      { id: "model", currentValue: "agy-default", options: [{ value: "agy-default" }, { value: "agy-model", name: "AGY Model" }] },
+      { id: "thought_level", currentValue: "low", options: [{ value: "low" }, { value: "high" }] },
+    ],
+  };
+
+  if (kind === "cli") {
+    const patch = JSON.parse(readFileSync(scenario.overlay, "utf8"));
+    assert.equal(patch[0].disabled, true);
+    assert.match(patch[1].insert[0].name, /a2a-dsh-worker\.mjs$/);
+  }
+  async function acpCall(message) {
+    const { method, id, params } = message;
+    if (method === "initialize") return respond(id, {
+      protocolVersion: 1, agentInfo: { version: "1.5.27-test" }, _meta: { antigravity: { tier: "test-tier" } },
+      agentCapabilities: { loadSession: true, mcpCapabilities: { http: true } },
+    });
+    if (["session/new", "session/load", "session/resume"].includes(method)) {
+      loaded = method !== "session/new";
+      assert.equal(params.cwd, scenario.cwd);
+      if (loaded) assert.equal(params.sessionId, sessionId);
+      mcp = params.mcpServers[0];
+      return respond(id, state);
+    }
+    if (method === "session/set_mode") {
+      assert.equal(params.modeId, "plan");
+      return respond(id, {});
+    }
+    if (method === "session/set_config_option") {
+      assert.equal(params.value, { model: "agy-model", thought_level: "high" }[params.configId]);
+      return respond(id, {});
+    }
+    if (method === "session/cancel") {
+      assert.equal(params.sessionId, sessionId);
+      return respond(promptId, { stopReason: "cancelled" });
+    }
+    if (method !== "session/prompt") throw new Error("Unexpected ACP method " + method);
+    assert.equal(params.sessionId, sessionId);
+    assert.match(params.prompt[0].text, /ask_coordinator/);
+    promptId = id;
+    if (loaded) {
+      update("agent_message_chunk", { content: { type: "text", text: "Resumed, ready to cancel." } });
+      return;
+    }
+    assert.equal(mcp.type, "http");
+    assert.equal(mcp.name, "a2a_coordinator");
+    const permission = (toolCall) => ask("session/request_permission", { sessionId, toolCall, options });
+    assert.deepEqual(await permission({ toolName: "ask_coordinator", serverName: mcp.name }),
+      outcome({ outcome: "selected", optionId: "allow-one" }));
+    assert.deepEqual(await permission({
+      name: "call_mcp_tool",
+      rawInput: { ServerName: mcp.name, ToolName: "ask_coordinator" },
+    }),
+      outcome({ outcome: "selected", optionId: "allow-one" }));
+    assert.deepEqual(await permission({
+      name: "mcp_a2a_coordinator_ask_coordinator", kind: "other",
+      title: "Run mcp_a2a_coordinator_ask_coordinator",
+    }), outcome({ outcome: "selected", optionId: "allow-one" }));
+    assert.deepEqual(await permission({ title: "Run mcp_a2a_coordinator_ask_coordinator", kind: "execute" }),
+      outcome({ outcome: "selected", optionId: "allow-one" }));
+    assert.deepEqual(await permission({ kind: "edit", locations: [{ path: "file" }] }),
+      outcome({ outcome: "selected", optionId: "reject-one" }));
+    assert.deepEqual(await permission({ kind: "execute" }), outcome({ outcome: "cancelled" }));
+
+    const headers = Object.fromEntries(mcp.headers.map(({ name, value }) => [name, value]));
+    const mcpRpc = (method, params, { auth = true, signal, notification = false } = {}) => fetch(mcp.url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...(auth ? headers : {}) },
+      body: JSON.stringify({ jsonrpc: "2.0", id: notification ? undefined : 1, method, params }),
+      signal,
+    });
+    assert.equal((await mcpRpc("initialize", {}, { auth: false })).status, 401);
+    assert.equal((await (await mcpRpc("initialize")).json()).result.serverInfo.name, "a2a-coordinator");
+    assert.equal((await mcpRpc("notifications/initialized", {}, { notification: true })).status, 202);
+    for (const method of ["server/discover", "tools/list"]) {
+      assert.equal((await (await mcpRpc(method)).json()).result.tools[0].name, "ask_coordinator");
+    }
+    const askTool = (question, control) => mcpRpc("tools/call", { name: "ask_coordinator", arguments: { question } }, control);
+    const abort = new AbortController();
+    const abandoned = askTool("Close my connection", { signal: abort.signal });
+    update("tool_call", { toolCallId: "callback", title: "asking" });
+    // The parent acknowledges the open request by steering this fixture via a
+    // test-only notification written to stdin, then we close the HTTP request.
+    replies.set("disconnect", () => abort.abort());
+    await assert.rejects(abandoned, { name: "AbortError" });
+    const callback = await askTool("Which workspace?").then((response) => response.json());
+    assert.equal(callback.result.content[0].text, "Use repo A");
+    update("usage_update", { used: 7 });
+    update("agent_message_chunk", { content: { type: "text", text: JSON.stringify(terminal) } });
+    respond(id, { stopReason: "end_turn" });
+  }
+
+  async function cliCall({ id, method, params }) {
+    if (method === "initialize") return respond(id, { ok: true, transport: "cli", version: "test" });
+    if (method === "models/list") return respond(id, { models: [{ id: "deepseek-test" }], model: "deepseek-test", effort: "none" });
+    if (["session/start", "session/resume"].includes(method)) {
+      loaded = method === "session/resume";
+      assert.equal(params.cwd, scenario.cwd);
+      if (loaded) assert.equal(params.sessionId, sessionId);
+      assert.deepEqual([params.sandbox, params.approvalPolicy], loaded ? ["workspace-write", "never"] : ["read-only", "ask"]);
+      return respond(id, { sessionId, effectiveConfig: { cwd: params.cwd, sandbox: params.sandbox, approvalPolicy: params.approvalPolicy } });
+    }
+    if (method === "server/reply") {
+      respond(id, {});
+      settle(params.id, params.result);
+      return;
+    }
+    if (method === "turn/steer") {
+      assert.deepEqual(params, { sessionId, turnId: activeTurn, text: "Proceed" });
+      notify("turn/progress", { sessionId, turnId: activeTurn, message: "Steered" });
+      return respond(id, { accepted: true });
+    }
+    if (method === "turn/interrupt") {
+      assert.equal(params.turnId, activeTurn);
+      respond(id, { accepted: true });
+      return respond(promptId, { status: "interrupted" });
+    }
+    if (method !== "turn/start") throw new Error("Unexpected DSH method " + method);
+    assert.equal(params.sessionId, sessionId);
+    activeTurn = params.turnId;
+    promptId = id;
+    const scope = { sessionId, turnId: activeTurn };
+    notify("turn/progress", { ...scope, message: "Started" });
+    if (loaded) return;
+    assert.match(params.prompt, /ask_user_question/);
+    assert.deepEqual(await ask("user-questions/request", {
+      ...scope, questions: [{ id: "q1", question: "Which option?", options: ["A"] }],
+    }), { answers: [{ id: "q1", selected: ["A"], custom: "Other" }] });
+    for (const decision of ["allowed-once", "rejected", "cancelled"]) {
+      assert.equal(await ask("approval/request", { ...scope, reason: "Demo", tool_name: "shell" }), decision);
+    }
+    respond(id, { status: "completed", output: JSON.stringify(terminal) });
+  }
+
+  createInterface({ input: process.stdin }).on("line", (line) => {
+    const message = JSON.parse(line);
+    if (!message.method) settle(message.id, message.result);
+    else Promise.resolve(kind === "acp" ? acpCall(message) : cliCall(message)).catch((error) => {
+      console.error(error);
+      process.exitCode = 1;
+      respond(message.id, { status: "failed", error: error.message });
+    });
+  });
+}
+
+function mockWorkerEvents() {
+  const events = [];
+  let signal;
+  return {
+    emit(event) {
+      events.push(event);
+      signal?.();
+    },
+    async next(predicate) {
+      for (;;) {
+        const index = events.findIndex(predicate);
+        if (index !== -1) return events.splice(index, 1)[0];
+        await new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error("Missing worker event. Observed: " + JSON.stringify(events.map((event) => event.type)))), 4000);
+          signal = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+        });
+      }
+    },
+  };
+}
+
+function mockWorkerSpawn(kind, onSpawn) {
+  return (bin, args, options) => {
+    const input = { cwd: options.cwd, overlay: args[args.indexOf("--patch") + 1] };
+    const processCode = "(" + mockTriAgentStdio.toString() + ")(" + JSON.stringify(kind) + ", " + JSON.stringify(input) + ")";
+    const child = spawn(process.execPath, ["--input-type=module", "-e", processCode], options);
+    onSpawn(bin, args, options, child);
+    return child;
+  };
+}
+
+test("Antigravity ACP inspects, isolates HTTP asks, forwards permissions, resumes, and cancels", { timeout: 15_000 }, async (t) => {
+  const { createAntigravityDriver } = await import("../src/drivers/antigravity.mjs");
+  const { dir, repoA: cwd, cfg, cleanup } = makeTempSetup();
+  let child;
+  const parameters = {
+    config: { ...cfg, antigravity: { bin: path.join(dir, "agy.exe") } },
+    spawnProcess: mockWorkerSpawn("acp", (bin, args, options, proc) => {
+      assert.equal(bin, parameters.config.antigravity.bin);
+      assert.deepEqual(args, ["acp", "--stdio", "--sandbox"]);
+      assert.equal(options.env.A2A_WORKER_ROLE, "antigravity");
+      child = proc;
+    }),
+  };
+  const driver = createAntigravityDriver(parameters);
+  let restarted;
+  t.after(async () => {
+    await restarted?.shutdown();
+    await driver.shutdown();
+    cleanup();
+  });
+  const catalog = await driver.inspectBState({ cwd });
+  assert.equal(catalog.transport, "acp");
+  assert.equal(catalog.tier, "test-tier");
+  assert.deepEqual(catalog.models.map(({ id, isDefault }) => ({ id, isDefault })), [
+    { id: "agy-default", isDefault: true },
+    { id: "agy-model", isDefault: false },
+  ]);
+  assert.deepEqual(catalog.models[0].supportedReasoningEfforts, ["low", "high"]);
+  assert.equal(catalog.modes.availableModes[0].id, "plan");
+  const options = { model: "agy-model", effort: "high", sandbox: "read-only", approvalPolicy: "on-request" };
+  const session = await driver.ensureSession({ cwd, options });
+  assert.equal(session.effectiveConfig.mode, "plan");
+  const events = mockWorkerEvents();
+  const { nativeSessionId } = session;
+  await driver.startTurn({ taskId: "acp", nativeSessionId, cwd, instruction: "Perform the work", options, emit: events.emit });
+  const request = () => events.next((event) => event.type === "turn.pending_request");
+  for (const [kind, decision] of [["command_approval", "accept"], ["file_approval", "decline"], ["command_approval", "cancel"]]) {
+    const ask = await request();
+    assert.equal(ask.kind, kind);
+    assert.deepEqual(ask.payload.approval.available_decisions, ["accept", "decline", "cancel"]);
+    await driver.resolvePendingRequest({ taskId: "acp", requestRef: ask.requestRef, reply: { decision } });
+  }
+  const abandoned = await request();
+  assert.equal(abandoned.kind, "ask_coordinator");
+  assert.equal(abandoned.payload.questions[0].question, "Close my connection");
+  child.stdin.write(JSON.stringify({ id: "disconnect", result: {} }) + "\n");
+  assert.equal((await events.next((event) => event.type === "turn.request_resolved")).nativeRequestId, abandoned.nativeRequestId);
+  assert.throws(() => abandoned.requestRef.reply({ text: "late" }), { code: "ask_stale" });
+  const ask = await request();
+  await driver.resolvePendingRequest({ taskId: "acp", requestRef: ask.requestRef, reply: { text: "Use repo A" } });
+  assert.equal((await events.next((event) => event.toolCall)).toolCall.title, "asking");
+  assert.equal((await events.next((event) => event.tokenUsage)).tokenUsage.used, 7);
+  const complete = await events.next((event) => event.type === "turn.completed");
+  assert.equal(complete.status, "completed", complete.error);
+  assert.equal(JSON.parse(complete.lastMessage).summary, "Worker finished");
+  await driver.shutdown();
+
+  restarted = createAntigravityDriver(parameters);
+  const resumed = await restarted.ensureSession({ cwd, options, existingSessionId: nativeSessionId });
+  assert.equal(resumed.reused, true);
+  assert.equal(resumed.nativeSessionId, nativeSessionId);
+  const resumedEvents = mockWorkerEvents();
+  const turn = await restarted.startTurn({ taskId: "resume", nativeSessionId, cwd, instruction: "Continue", emit: resumedEvents.emit });
+  await resumedEvents.next((event) => event.deltaText?.startsWith("Resumed"));
+  assert.deepEqual(await restarted.interruptTurn({ taskId: "resume", nativeTurnId: turn.nativeTurnId }), { accepted: true });
+  assert.equal((await resumedEvents.next((event) => event.type === "turn.completed")).status, "interrupted");
+
+  const earlyEvents = mockWorkerEvents();
+  await restarted.startTurn({
+    taskId: "early-cancel", nativeSessionId, cwd, instruction: "Do not dispatch",
+    async emit(event) {
+      if (event.type === "turn.started") {
+        assert.deepEqual(await restarted.interruptTurn({ taskId: "early-cancel", nativeTurnId: event.turnId }), { accepted: true });
+      }
+      earlyEvents.emit(event);
+    },
+  });
+  assert.equal((await earlyEvents.next((event) => event.type === "turn.completed")).status, "interrupted");
+
+  const shutdownEvents = mockWorkerEvents();
+  let recorded = false;
+  await restarted.startTurn({
+    taskId: "shutdown", nativeSessionId, cwd, instruction: "Continue",
+    async emit(event) {
+      if (event.type === "turn.completed") {
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        recorded = true;
+      }
+      shutdownEvents.emit(event);
+    },
+  });
+  await shutdownEvents.next((event) => event.deltaText?.startsWith("Resumed"));
+  await restarted.shutdown();
+  assert.equal(recorded, true, "Shutdown must finish recording the canceled turn before closing the ledger");
+});
+
+test("DSH CLI stdio inspects, applies sandbox, handles live replies and steer, and resumes a canceled turn", { timeout: 15_000 }, async (t) => {
+  const { createDshCliDriver } = await import("../src/drivers/dsh-cli.mjs");
+  const { repoA: cwd, cfg, cleanup } = makeTempSetup();
+  const driver = createDshCliDriver({
+    config: { ...cfg, dsh: { profile: "headless-test", bin: process.execPath } },
+    spawnProcess: mockWorkerSpawn("cli", (bin, args, options) => {
+      assert.equal(bin, process.execPath);
+      assert.deepEqual(args.slice(0, 3), ["--profile", "headless-test", "--patch"]);
+      assert.ok(args[3].startsWith(cfg.dataDir));
+      assert.equal(options.env.DSH_HOME, process.env.DSH_HOME || path.join(cfg.dataDir, "dsh"));
+      assert.equal(options.cwd, cwd);
+    }),
+  });
+  t.after(async () => {
+    await driver.shutdown();
+    cleanup();
+  });
+  assert.equal((await driver.inspectBState({ cwd })).models[0].id, "deepseek-test");
+  const session = await driver.ensureSession({ cwd, options: { sandbox: "read-only", approvalPolicy: "on-request" } });
+  assert.equal(session.effectiveConfig.approvalPolicy, "ask");
+  const { nativeSessionId } = session;
+  const events = mockWorkerEvents();
+  const { nativeTurnId } = await driver.startTurn({ taskId: "cli", nativeSessionId, cwd, instruction: "Do the work", emit: events.emit });
+  const request = () => events.next((event) => event.type === "turn.pending_request");
+  const ask = await request();
+  assert.equal(ask.kind, "clarification");
+  assert.deepEqual(await driver.steerTurn({ taskId: "cli", expectedTurnId: nativeTurnId, instruction: "Proceed" }), { accepted: true });
+  assert.equal((await events.next((event) => event.deltaText === "Steered")).turnId, nativeTurnId);
+  await driver.resolvePendingRequest({ taskId: "cli", requestRef: ask.requestRef, reply: { answers: { q1: { answers: ["A", "Other"] } } } });
+  for (const decision of ["accept", "decline", "cancel"]) {
+    const approval = await request();
+    assert.equal(approval.kind, "command_approval");
+    await driver.resolvePendingRequest({ taskId: "cli", requestRef: approval.requestRef, reply: { decision } });
+  }
+  const complete = await events.next((event) => event.type === "turn.completed");
+  assert.equal(complete.status, "completed", complete.error);
+  assert.equal(JSON.parse(complete.lastMessage).outcome, "done");
+  const resumed = await driver.ensureSession({ cwd, existingSessionId: nativeSessionId, options: { sandbox: "workspace-write", approvalPolicy: "never" } });
+  assert.equal(resumed.reused, true);
+  const resumedEvents = mockWorkerEvents();
+  const turn = await driver.startTurn({ taskId: "cli-second", nativeSessionId, cwd, instruction: "Continue", emit: resumedEvents.emit });
+  await resumedEvents.next((event) => event.deltaText === "Started");
+  assert.deepEqual(await driver.interruptTurn({ taskId: "cli-second", nativeTurnId: turn.nativeTurnId }), { accepted: true });
+  assert.equal((await resumedEvents.next((event) => event.type === "turn.completed")).status, "interrupted");
+});
+
+
+test("Antigravity and DSH install workspace MCP and preserve unrelated workspace rules", async (t) => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "a2a-leader-"));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  const args = { workspace, adapterPath: path.join(workspace, "adapter.mjs"), apply: true };
+  const agyRule = path.join(workspace, ".agents", "rules", "a2a-core.md");
+  const agyPrefix = "---\ntrigger: always_on\n---\n# Existing Antigravity rule\n";
+  fs.mkdirSync(path.dirname(agyRule), { recursive: true });
+  fs.writeFileSync(agyRule, agyPrefix);
+  const agy = await installLeader({ ...args, leader: "antigravity" });
+  assert.equal(agy.rulePath, agyRule);
+  assert.ok(fs.readFileSync(agyRule, "utf8").startsWith(agyPrefix));
+  assert.match(fs.readFileSync(agyRule, "utf8"), /<!-- a2a-core:start -->[\s\S]*ask_question[\s\S]*<!-- a2a-core:end -->/);
+  assert.equal((await installLeader({ ...args, leader: "antigravity" })).changed, false);
+
+  const agents = path.join(workspace, "AGENTS.md");
+  fs.writeFileSync(agents, "# Existing rule\r\n<!-- a2a-core:start -->\r\nOld rule\r\n<!-- a2a-core:end -->\r\n# Trailing rule\r\n");
+  const overlay = path.join(workspace, ".a2a-dsh.patch.yml");
+  const unrelated = { insert: [{ id: "other", name: "other-plugin" }] };
+  fs.writeFileSync(overlay, JSON.stringify([unrelated]));
+  const dsh = await installLeader({ ...args, leader: "dsh" });
+  const visible = dsh.desktopSettingsEntry["a2a-core"];
+  assert.equal(visible.toolCallTimeoutMs, 120_000);
+  assert.equal(visible.alwaysVisible, true);
+  const [kept, added] = JSON.parse(fs.readFileSync(overlay, "utf8"));
+  assert.deepEqual(kept, unrelated);
+  assert.deepEqual(added.insert[0].config, { serverName: "a2a-core", ...visible });
+  assert.equal(dsh.dshRulePath, agents);
+  const instructions = fs.readFileSync(agents, "utf8");
+  assert.ok(instructions.startsWith("# Existing rule\r\n"));
+  assert.ok(instructions.endsWith("# Trailing rule\r\n"));
+  assert.match(instructions, /<!-- a2a-core:start -->[\s\S]*ask_user_question[\s\S]*<!-- a2a-core:end -->/);
+  assert.doesNotMatch(instructions, /Old rule/);
+  assert.equal((await installLeader({ ...args, leader: "dsh" })).changed, false);
+});
+
+test("Codex leader uses the active isolated CODEX_HOME and preserves timeout settings across profile changes", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "a2a-codex-leader-"));
+  const previousHome = process.env.CODEX_HOME;
+  const previousOptions = process.env.NODE_OPTIONS;
+  t.after(() => {
+    if (previousHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = previousHome;
+    if (previousOptions === undefined) delete process.env.NODE_OPTIONS;
+    else process.env.NODE_OPTIONS = previousOptions;
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+  const workspace = path.join(root, "workspace");
+  const codexHome = path.join(root, "codex-home");
+  fs.mkdirSync(workspace);
+  fs.mkdirSync(codexHome);
+  process.env.CODEX_HOME = codexHome;
+  const toml = path.join(codexHome, "config.toml");
+  const preload = path.join(root, "codex-cli.mjs");
+  process.env.NODE_OPTIONS = "--import=" + pathToFileURL(preload).href;
+  // The Node executable stands in for Codex on every platform. The preload
+  // records registration and exposes the corresponding list/get JSON responses.
+  fs.writeFileSync(preload, String.raw`
+import fs from "node:fs";
+import path from "node:path";
+const file = path.join(process.env.CODEX_HOME, "config.toml");
+const current = fs.readFileSync(file, "utf8");
+const [, operation, ...input] = process.argv.slice(1).map((arg, i) => i === 0 ? path.basename(arg) : arg);
+const read = (key) => {
+  const value = current.match(new RegExp("^" + key + " = (.*)$", "m"))?.[1];
+  return value?.startsWith("'") ? value.slice(1, -1) : value ? JSON.parse(value) : undefined;
+};
+const existing = current.includes("[mcp_servers.a2a-core]");
+if (operation === "list") console.log(JSON.stringify(existing ? [{ name: "a2a-core", enabled: true }] : []));
+else if (operation === "get") {
+  const section = current.slice(current.indexOf("[mcp_servers.a2a-core]"));
+  console.log(JSON.stringify({
+    transport: { type: "stdio", command: section.match(/^command = (.*)$/m) && JSON.parse(section.match(/^command = (.*)$/m)[1]), args: JSON.parse(section.match(/^args = (.*)$/m)[1]), env: { A2A_CONFIG_FILE: read("A2A_CONFIG_FILE") } },
+    tool_timeout_sec: read("tool_timeout_sec"),
+  }));
+} else if (operation === "add" && !existing) {
+  const [, , pair, separator, command, ...args] = input;
+  if (separator !== "--" || !pair.startsWith("A2A_CONFIG_FILE=")) process.exit(2);
+  fs.appendFileSync(file, "\n[mcp_servers.a2a-core]\ncommand = " + JSON.stringify(command) + "\nargs = " + JSON.stringify(args) + "\ntool_timeout_sec = 137\n\n[mcp_servers.a2a-core.env]\nA2A_CONFIG_FILE = '" + pair.slice(16) + "'\n");
+} else process.exit(2);
+process.exit(0);
+`);
+  const existingToml = "# Existing global settings\n[mcp_servers.other]\ncommand = \"other\"\n";
+  fs.writeFileSync(toml, existingToml);
+  const rules = path.join(workspace, "AGENTS.md");
+  fs.writeFileSync(rules, "# OMX rules\n");
+  const request = {
+    leader: "codex", leaderBin: process.execPath, workspace,
+    adapterPath: path.join(workspace, "adapter.mjs"), configPath: path.join(root, "one.json"), apply: true,
+  };
+  assert.equal((await installLeader(request)).changed, true);
+  assert.equal((await installLeader(request)).changed, false);
+  const next = { ...request, configPath: path.join(root, "two.json") };
+  assert.equal((await installLeader(next)).changed, true);
+  assert.equal((await installLeader(next)).changed, false);
+  const config = fs.readFileSync(toml, "utf8");
+  assert.ok(config.startsWith(existingToml));
+  assert.ok(config.includes("A2A_CONFIG_FILE = " + JSON.stringify(next.configPath)));
+  assert.match(config, /^tool_timeout_sec = 137$/m);
+  const installedRules = fs.readFileSync(rules, "utf8");
+  assert.ok(installedRules.startsWith("# OMX rules\n"));
+  assert.match(installedRules, /<!-- a2a-core:start -->[\s\S]*request_user_input[\s\S]*<!-- a2a-core:end -->/);
+});
+
+
+test("Bundled DSH Cordis worker relays live tool requests, steering, and interruption", { timeout: 5_000 }, async (t) => {
+  const input = new PassThrough();
+  const output = new PassThrough();
+  const reader = createInterface({ input: output });
+  const lines = reader[Symbol.asyncIterator]();
+  t.after(() => {
+    input.end();
+    reader.close();
+  });
+
+  const handlers = new Map();
+  const events = [];
+  let revision;
+  let idle = Promise.resolve();
+  let flushed = 0;
+  const agent = {
+    id: "session-worker",
+    status: "idle",
+    session: { get seq() { return events.length; }, eventAt: (i) => events[i] },
+    model: { select() {} },
+    whenIdle: () => idle,
+    steer(message) { revision = message.content[0].text; },
+    cancel() { this.abort.abort(); },
+    followup() {
+      this.status = "running";
+      this.abort = new AbortController();
+      const request = { agent: this, signal: this.abort.signal };
+      idle = (async () => {
+        events.push({ type: "turn/start" });
+        const approved = await handlers.get("approval/request")({ ...request, toolName: "bash" }, () => assert.fail());
+        if (approved === "cancelled") return;
+        assert.equal(approved, "allowed-once");
+        const reply = await handlers.get("user-questions/request")({
+          ...request,
+          questions: [{ id: "q", question: "Which option?", options: [{ label: "A" }] }],
+        }, () => assert.fail());
+        assert.equal(reply.answers[0].selected[0], "A");
+        const text = JSON.stringify({ outcome: "done", summary: revision, questions: [] });
+        events.push(
+          { type: "assistant/message", data: { message: { content: [{ type: "text", text }] } } },
+          { type: "turn/end", data: { reason: { kind: "completed" } } },
+        );
+      })().finally(() => { this.status = "idle"; });
+    },
+  };
+  const ctx = {
+    on: (key, fn) => handlers.set(key, fn),
+    get() {},
+    agents: { create: async () => ({ agent }) },
+    approval: { setPolicy() {} },
+    permissionPresets: { resolve() {}, set() {} },
+    sessions: { async flush() { flushed++; } },
+    agentDefaultModel: { currentSelection: () => ({ provider: "test", model: "test" }) },
+  };
+  mountWorker(ctx, { input, output });
+  const read = async () => JSON.parse((await lines.next()).value);
+  const send = (id, method, params) => input.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+
+  send(1, "session/start", { cwd: process.cwd(), sandbox: "read-only", approvalPolicy: "ask" });
+  assert.equal((await read()).result.sessionId, agent.id);
+  const first = { sessionId: agent.id, turnId: "turn-1" };
+  send(2, "turn/start", { ...first, prompt: "Proceed" });
+  const approval = await read();
+  assert.equal(approval.method, "approval/request");
+  assert.equal(approval.params.tool_name, "bash");
+  send(3, "turn/steer", { ...first, text: "Use the revised requirement" });
+  assert.equal((await read()).result.accepted, true);
+  send(4, "server/reply", { id: approval.id, result: "allowed-once" });
+  const replies = [await read(), await read()];
+  assert.equal(replies.find((message) => message.id === 4).result.accepted, true);
+  const clarification = replies.find((message) => message.method === "user-questions/request");
+  assert.deepEqual(clarification.params.questions[0].options, ["A"]);
+  send(5, "server/reply", { id: clarification.id, result: { answers: [{ id: "q", selected: ["A"] }] } });
+  const result = [await read(), await read()].find((message) => message.id === 2).result;
+  assert.equal(result.status, "completed");
+  assert.equal(JSON.parse(result.output).summary, "Use the revised requirement");
+  assert.equal(flushed, 1);
+
+  const second = { ...first, turnId: "turn-2" };
+  send(6, "turn/start", { ...second, prompt: "Start again" });
+  const pending = await read();
+  assert.equal(pending.method, "approval/request");
+  send(7, "turn/interrupt", second);
+  const interrupted = [await read(), await read(), await read()];
+  assert.deepEqual(interrupted.find((message) => message.method === "server/request_resolved").params, { ...second, id: pending.id });
+  assert.equal(interrupted.find((message) => message.id === 7).result.accepted, true);
+  assert.equal(interrupted.find((message) => message.id === 6).result.status, "interrupted");
+  assert.equal(flushed, 2);
 });

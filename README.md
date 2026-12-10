@@ -17,14 +17,14 @@ npm run setup -- --a antigravity --b codex --workspace D:\Code\my-project --no-a
 
 | 宿主 | A 端接入 | B 端前置条件 |
 | --- | --- | --- |
-| Codex | 注册 stdio MCP | 已登录的 Codex CLI，默认继承个人 `~/.codex` |
-| Antigravity | 注册 stdio MCP | 可用的 `agy` 命令和对应账户 |
-| Claude | Claude Code 注册 stdio MCP | 已登录的 Claude Code CLI |
-| DSH | 由支持 MCP 客户端的 DSH 宿主加载注册配置，安装预览会给出接入方式 | 已运行的旧版 `dsh-a2a` 桥，固定工作区和受限权限。需要现有的端口文件及令牌文件，由 `A2A_DSH_PORT_FILE` 和 `A2A_DSH_TOKEN_FILE` 指定，或填入 profile 配置的 `dsh.portFile` 和 `dsh.tokenFile` |
+| Codex | 注册 stdio MCP（写入当前 `CODEX_HOME` 与 `AGENTS.md`） | 已登录的 Codex CLI，默认继承个人 `~/.codex` |
+| Antigravity | 注册工作区 `.agents/mcp_config.json` 与 `.agents/rules/a2a-core.md` | 可用的 `agy` 命令（通过 `agy acp --stdio --sandbox` 运行）和对应登录账户 |
+| Claude | 注册工作区 `.mcp.json` | 已登录的 Claude Code CLI（兼容模式） |
+| DSH | 生成工作区 `.a2a-dsh.patch.yml`（overlay）与 `AGENTS.md`，安装输出含 CLI 启动命令及 Desktop Settings 条目 | 支持 CLI (`--dsh-transport cli`，默认，通过内置 Cordis worker 在任意工作区运行，实时模型推理需配置有效模型凭据）与 Desktop Bridge (`--dsh-transport bridge`，传入 `--dsh-port-file` 与 `--dsh-token-file`，对接内置桥插件 v0.2.0 或兼容的 `dsh-a2a` 桌面桥；若旧版桌面桥固定工作区且配置为 `danger-full-access`，需配合 `--no-audit` 与匹配 `cwd`） |
 
-同一 A 端已有本仓库的注册时，可以重新选择 B 端并运行安装。安装器只改写指向同一个适配器的注册，遇到其他同名服务器或已定制的 Codex 注册会报冲突。Codex A 端配置的作用域是当前 CODEX_HOME。DSH Web 使用安装结果中的启动命令加载 overlay，DSH Desktop 使用输出的 Settings 条目。
+同一 A 端已有本仓库的注册时，可以重新选择 B 端并运行安装。安装器只改写指向同一个适配器的注册并合并工作区规则块，遇到其他同名服务器或已定制的 Codex 注册会报冲突。Codex A 端配置的作用域是当前 `CODEX_HOME`。DSH 可使用安装输出中的 `--patch` 命令或 Settings 条目加载 MCP 客户端。
 
-安装后，在 A 端重新加载 MCP 并调用 `a2a_card`。返回的 `default_driver` 是该配置选择的 B 端。以卡片实际报告的能力为准，有些 B 端不支持回合内阻塞反问、审批或 steer。Claude 与 Antigravity 的 B 端把反问放到回合结束后，同会话续答。DSH 旧桥的审批信息只支持拒绝与取消。原先的手工安装可以照常使用，未指定 `workerDrivers` 时默认使用 Codex。
+安装后，在 A 端重新加载 MCP 并调用 `a2a_card`。返回的 `default_driver` 是该配置选择的 B 端，实际能力以 `drivers.<name>.capabilities` 为准：`codex` 与 `dsh`（CLI）支持回合内 `turnSteer`，`codex`、`antigravity`（ACP）、`dsh`（CLI 与完整支持双向 RPC 的 Desktop 桥）均支持回合内阻塞提问、审批转发与同回合恢复；`claude` 兼容模式将反问放到回合结束后同会话续答。不支持扩展推理强度的后端在 `a2a_session(configure)` 中使用 `"none"`。原先的手工安装可以照常使用，未指定 `workerDrivers` 时默认使用 `codex`。
 
 ### 在 Windows 上与 Codex Desktop 共享连接
 
@@ -40,7 +40,7 @@ npm run setup -- --a antigravity --b codex --workspace D:\Code\my-project --no-s
 
 也可手动配置 `codex.wsUrl` 或环境变量 `A2A_CODEX_WS_URL`。该环境变量优先于 profile 配置，空值使用 stdio。安装器创建的服务只绑定本机回环地址。
 
-`a2a_session(inspect)` 的 `workspace_sessions` 按最近更新时间列出当前工作目录中该驱动的会话，并显示该会话的活跃任务。可在确认模型与推理强度时选定已有 `session_key`，延续相关任务的上下文。
+`a2a_session(inspect)` 的 `workspace_sessions` 按最近更新时间列出当前工作目录中该驱动的会话，附带 `active_task_state` 及最近任务的 `last_task_state`、`last_task_instruction`、`last_task_summary` 摘要，便于结合语义判断是否复用已有 `session_key`。
 
 ## 用 Agent 安装
 

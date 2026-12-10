@@ -9,7 +9,7 @@ import { resolveCodexBinary } from "./drivers/codex-app-server.mjs";
 import { applySharedWs, planSharedWs } from "./codex-shared-ws.mjs";
 
 const hosts = ["codex", "antigravity", "claude", "dsh"];
-const usage = "npm run setup -- --a <" + hosts.join("|") + "> --b <" + WORKER_NAMES.join("|") + "> [--workspace PATH] [--audit|--no-audit] [--shared-ws|--no-shared-ws] [--ws-port PORT] [--check] [--apply]";
+const usage = "npm run setup -- --a <" + hosts.join("|") + "> --b <" + WORKER_NAMES.join("|") + "> [--workspace PATH] [--worker-bin PATH] [--dsh-transport bridge|cli|auto] [--dsh-port-file PATH] [--dsh-token-file PATH] [--audit|--no-audit] [--shared-ws|--no-shared-ws] [--ws-port PORT] [--check] [--apply]";
 
 async function main() {
   const { values } = parseArgs({ allowNegative: true, options: {
@@ -19,6 +19,9 @@ async function main() {
     profile: { type: "string" },
     "worker-bin": { type: "string" },
     "leader-bin": { type: "string" },
+    "dsh-port-file": { type: "string" },
+    "dsh-token-file": { type: "string" },
+    "dsh-transport": { type: "string" },
     audit: { type: "boolean" },
     "shared-ws": { type: "boolean" },
     "ws-port": { type: "string" },
@@ -53,8 +56,24 @@ async function main() {
     dataDir: path.join(profileDir, "runtime"),
     auditEffectiveConfig,
   };
-  if (b === "dsh" && values["worker-bin"]) throw new Error("DSH B-side uses the existing bridge, not a worker binary");
   if (values["worker-bin"]) selected[b] = { ...selected[b], bin: values["worker-bin"] };
+  const dshOptions = {
+    portFile: values["dsh-port-file"],
+    tokenFile: values["dsh-token-file"],
+    transport: values["dsh-transport"],
+  };
+  if (Object.values(dshOptions).some((value) => value !== undefined)) {
+    if (b !== "dsh") throw new Error("DSH options require --b dsh");
+    if (dshOptions.transport !== undefined && !["bridge", "cli", "auto"].includes(dshOptions.transport)) {
+      throw new Error("--dsh-transport must be bridge, cli, or auto");
+    }
+    selected.dsh = { ...selected.dsh };
+    for (const [key, value] of Object.entries(dshOptions)) {
+      if (value === undefined) continue;
+      if (!value.trim()) throw new Error(`DSH ${key} cannot be empty`);
+      selected.dsh[key] = key === "transport" ? value : path.resolve(value);
+    }
+  }
   const adapterPath = path.join(REPO_ROOT, "src", "adapter-mcp.mjs");
   const args = { leader: a, workspace, adapterPath, configPath, dataDir: selected.dataDir, nodePath: process.execPath, leaderBin: values["leader-bin"] };
   const plan = await installLeader({ ...args, apply: false });

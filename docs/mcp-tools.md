@@ -18,7 +18,7 @@
 
 ## Standard A-Side Workflow
 
-1. **Session Start:** Call `a2a_session(action="inspect", cwd, session_key)` to check `workspace_sessions` (including `last_task_state`, `last_task_instruction`, and `last_task_summary` previews for semantic reuse), available models, and B-side state, confirm session choice and `(model, effort)` with the user, then call `a2a_session(action="configure", ...)`.
+1. **Session Start:** Call `a2a_session(action="inspect", cwd, session_key)` to check `workspace_sessions` (including `last_task_state`, `last_task_instruction`, and `last_task_summary` previews for semantic reuse), available models, and B-side state, confirm session choice and `(model, effort)` with the user (using `"none"` when a worker exposes no reasoning efforts), then call `a2a_session(action="configure", ...)`. If a queued submission hits `behind_task_id` on an unresolved `INPUT_REQUIRED` blocker in the same workspace, ask the user whether to answer the blocked ask or cancel it before retrying.
 2. **Dispatch:** Call `a2a_task_send(...)` with a unique `idempotency_key` (`>= 8` chars).
 3. **Wait & Feedback Loop:** Poll `a2a_task_wait(task_id, wait_ms=45000)`:
    - On `INPUT_REQUIRED` (or `pending_nonblocking_asks`), reply autonomously via `a2a_task_reply(task_id, ask_id, ...)` only when settled by the agreed spec/safe workspace scope; otherwise ask the user first.

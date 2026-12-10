@@ -4,27 +4,42 @@
 
 ```text
 a2a-core/
-├── package.json                  # ESM scripts (daemon, mcp, test, e2e:codex)
+├── package.json                  # ESM scripts (daemon, mcp, setup, test, e2e:codex)
 ├── a2a.config.example.json       # Optional config override template
-├── rules/
-│   └── antigravity-a2a-core.md   # A-side delegation & model/effort governance rule
+├── prompts/                      # A-side setup instructions prompt
+├── rules/                        # Managed host rules (antigravity, codex, dsh)
 ├── docs/                         # Detailed architecture, config, API & test docs
 ├── src/
 │   ├── config.mjs                # Config loader (a2a.config.json + env overrides)
 │   ├── daemon.mjs                # Loopback HTTP JSON-RPC daemon + bearer token ACL
 │   ├── adapter-mcp.mjs           # Zero-dep stdio MCP server (auto-starts daemon)
+│   ├── install.mjs               # Profile setup CLI (`npm run setup`)
+│   ├── install-leader.mjs        # Idempotent MCP & rule installer (codex/antigravity/claude/dsh)
+│   ├── codex-shared-ws.mjs       # Windows Codex Desktop shared WebSocket provisioner
 │   ├── core/
 │   │   ├── constants.mjs         # Task states, ask kinds, limits, A2AError
 │   │   ├── ledger.mjs            # node:sqlite schema & transactional queries
 │   │   ├── policy.mjs            # Workspace cwd, model/effort & sandbox validation
 │   │   ├── workspace.mjs         # Git pre/post workspace status & diff helpers
 │   │   └── engine.mjs            # State machine, queue, ask_id broker, reconcile
+│   ├── dsh/
+│   │   ├── a2a-dsh-worker.mjs         # Bundled Cordis stdio worker plugin for DSH CLI
+│   │   └── a2a-dsh-desktop-bridge.mjs # Bundled HTTP bridge v0.2.0 plugin for DSH Desktop/Web
 │   └── drivers/
 │       ├── driver.mjs            # WorkerDriver interface validator
-│       └── codex-app-server.mjs  # Codex CLI app-server --stdio driver
+│       ├── registry.mjs          # Driver registry (codex, antigravity, dsh, claude)
+│       ├── codex-app-server.mjs  # Codex CLI app-server (--stdio / ws://) driver
+│       ├── antigravity.mjs       # Antigravity ACP driver (agy acp --stdio --sandbox)
+│       ├── dsh.mjs               # DSH transport selector + Desktop HTTP bridge driver
+│       ├── dsh-cli.mjs           # DSH CLI Cordis stdio driver
+│       ├── claude.mjs            # Claude headless compatibility driver
+│       ├── claude-headless.mjs   # Shared headless runner & outcome parser
+│       ├── coordinator-mcp.mjs   # Shared localhost HTTP ask_coordinator MCP callback server
+│       ├── stdio-rpc.mjs         # Line-delimited JSON-RPC over child stdio
+│       └── structured-turn.mjs   # Shared structured outcome prompt & JSON parser
 └── test/
     ├── fake-driver.mjs           # Harness-neutral mock WorkerDriver
-    ├── core.test.mjs             # Core invariants & MCP adapter unit/integration suite
+    ├── core.test.mjs             # Core, multi-driver, installer & MCP suite (53 tests)
     └── codex-e2e.mjs             # Live Codex app-server E2E test
 ```
 
@@ -48,7 +63,7 @@ a2a-core/
    - `turn.pending_request` (`kind`, `isBlocking`, `nativeRequestId`, `requestRef`, `connGen`, `payload`)
    - `turn.request_resolved`
    - `turn.completed` (`status`, `lastMessage`, `diff`, `tokenUsage`, `error`)
-3. Register the driver in `src/daemon.mjs` (`engine.registerDriver(...)`).
+3. Register the driver in `src/drivers/registry.mjs` (`factories`).
 4. Verify harness-neutrality using `test/fake-driver.mjs` as a template.
 
 ---

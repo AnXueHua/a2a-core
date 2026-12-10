@@ -540,11 +540,10 @@ export function createA2AEngine({ config, ledger, logger = console }) {
     };
   }
 
-  async function syncBSettingsIfChanged(driver, sessionRow, cwd) {
+  async function syncBSettingsIfChanged(driver, sessionRow, cwd, bState) {
     if (!sessionRow || typeof driver.inspectBState !== "function") return { session: sessionRow, bChanged: false, bActive: false };
-    let bState;
     try {
-      bState = await driver.inspectBState({ nativeSessionId: sessionRow.native_session_id, cwd });
+      if (bState === undefined) bState = await driver.inspectBState({ nativeSessionId: sessionRow.native_session_id, cwd });
     } catch {
       return { session: sessionRow, bChanged: false, bActive: false };
     }
@@ -616,6 +615,11 @@ export function createA2AEngine({ config, ledger, logger = console }) {
         },
       });
       if (ledger.getTask(taskId).state === "CANCEL_REQUESTED") {
+        try {
+          await driver.releaseIdleSession?.({ nativeSessionId: ensured.nativeSessionId });
+        } catch (error) {
+          logger.warn?.(`releaseIdleSession failed: ${error?.message ?? error}`);
+        }
         return finalizeTask(taskId, "CANCELED", { error_reason: "canceled_before_turn" });
       }
       const nativeSessionId = ensured.nativeSessionId;
@@ -755,7 +759,7 @@ export function createA2AEngine({ config, ledger, logger = console }) {
       if (typeof driver.inspectBState === "function") {
         bState = await driver.inspectBState({ nativeSessionId: sessionRow?.native_session_id || "", cwd });
         if (sessionRow) {
-          const sync = await syncBSettingsIfChanged(driver, sessionRow, cwd);
+          const sync = await syncBSettingsIfChanged(driver, sessionRow, cwd, bState);
           sessionRow = sync.session;
           bChanged = sync.bChanged;
           bActive = sync.bActive;
@@ -874,8 +878,10 @@ export function createA2AEngine({ config, ledger, logger = console }) {
       }
 
       let sessionRow = sessionKey ? ledger.getSession(driverName, cwdKey, sessionKey) : null;
+      let bState;
       if (sessionRow && !ledger.findActiveTaskForSession(driverName, workspaceKey, sessionKey)) {
         const sync = await syncBSettingsIfChanged(driver, sessionRow, cwd);
+        bState = sync.bState;
         if (sync.bActive) {
           throw new A2AError(
             "thread_busy_in_b",
@@ -888,13 +894,18 @@ export function createA2AEngine({ config, ledger, logger = console }) {
       const resolvedModel = policy.model || sessionRow?.configured_model || "";
       const resolvedEffort = policy.effort || sessionRow?.configured_effort || "";
 
-      if (driverName === "codex" && config.requireSessionConfig && (!resolvedModel || !resolvedEffort || (sessionKey && !sessionRow?.confirmed_by_user && !policy.model))) {
-        const bState = typeof driver.inspectBState === "function" ? await driver.inspectBState({ nativeSessionId: sessionRow?.native_session_id || "", cwd }) : null;
-        throw new A2AError(
-          "session_model_unconfirmed",
-          "Confirm B-side model and effort with the user via a2a_session(action='configure') or pass explicit model and effort",
-          { b_state: bState },
-        );
+      // A complete explicit pair or a confirmed session can dispatch without model discovery.
+      const confirmed = (policy.model && policy.effort) ||
+        (resolvedModel && resolvedEffort && sessionRow?.confirmed_by_user);
+      if (config.requireSessionConfig && !confirmed && typeof driver.inspectBState === "function") {
+        bState ??= await driver.inspectBState({ nativeSessionId: sessionRow?.native_session_id || "", cwd });
+        if (Array.isArray(bState?.models) && bState.models.length > 0) {
+          throw new A2AError(
+            "session_model_unconfirmed",
+            "Confirm B-side model and effort with the user via a2a_session(action='configure') or pass explicit model and effort",
+            { b_state: bState },
+          );
+        }
       }
 
       const taskId = crypto.randomUUID();
