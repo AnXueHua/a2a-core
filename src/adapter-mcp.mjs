@@ -135,7 +135,7 @@ const TOOLS = [
         driver: { type: "string", description: "Worker driver name. Omit to use the configured default." },
         cwd: { type: "string", description: "Absolute project workspace path shared with B-side." },
         session_key: { type: "string", description: "Stable session key for A->B continuity." },
-        model: { type: "string", description: "Required when action=configure (e.g. gpt-6.2-sol or gpt-6.2-astra)." },
+        model: { type: "string", description: "Required for configure. Use a model ID from the worker's latest b_state.models." },
         effort: { type: "string", description: "Required for configure. Use an effort supported by the worker, or none when effort is unavailable." },
         confirmed_by_user: { type: "boolean" },
       },

@@ -49,15 +49,19 @@
 
 | Key | Default | Description |
 |---|---|---|
-| `bin` | `""` | Optional explicit path to `codex` / `codex.exe`. When empty, resolved via `CODEX_CLI_PATH` or newest `%LOCALAPPDATA%\OpenAI\Codex\bin\*\codex.exe`. |
+| `bin` | `""` | Optional stable executable path. Windows discovery checks CLI overrides, the newest Desktop binary under `%LOCALAPPDATA%\OpenAI\Codex\bin`, the OpenAI.Codex Appx package, then PATH. |
 | `wsUrl` | `""` | Shared WebSocket `codex app-server` endpoint (`A2A_CODEX_WS_URL`, e.g. `ws://127.0.0.1:<PORT>` for Codex Desktop live sync); empty uses `--stdio`. |
 | `wsTaskProfile` | — | Profile owning the Windows Scheduled Task (`A2A-Codex-Shared-AppServer-<SID>`) provisioned by `--shared-ws` (`--no-shared-ws` removes it). |
 | `sandbox` | `"workspace-write"` | Default sandbox (`"workspace-write"` or `"read-only"`). |
 | `approvalPolicy` | `"on-request"` | `"on-request"`, `"untrusted"`, or `"never"`. |
 | `approvalsReviewer` | `"user"` | Routes escalated approvals back through `a2a-core`. |
-| `defaultModel` | `"gpt-6.2-sol"` | Fallback model when unspecified. |
-| `defaultEffort` | `"low"` | Fallback reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`, `ultra`). |
+| `defaultModel` | B-side | Optional override for tasks without an explicit or session model. |
+| `defaultEffort` | B-side | Optional override. Use an effort advertised by the selected model in `b_state.models`. |
 | `disabledMcpServers` | `[]` | Names of MCP servers in `~/.codex/config.toml` to disable in worker turns (`-c mcp_servers.<name>.enabled=false`). |
 | `disableHooks` | `true` | Passes `--disable hooks` to isolate worker turns from user shell hooks. |
 | `enableDefaultRequestUserInput` | `true` | Passes `--enable default_mode_request_user_input`. |
 | `unsubscribeOnIdle` | `true` | Calls `thread/unsubscribe` after turns so B-side threads stay unlocked. |
+
+When confirmation is optional, missing fields follow the worker's current configuration. The model falls back to the worker's active model, then the catalog entry marked `isDefault`. Effort falls back to the selected model's `defaultReasoningEffort`, then the worker's active effort. Unknown fields are left to the worker. These defaults do not bypass `requireSessionConfig`.
+
+On Windows, reapply `--shared-ws --apply` with the owning profile to refresh its scheduled action and `shared-ws-launcher.ps1` while keeping the endpoint. Each launch checks stable `--worker-bin` and `A2A_CODEX_BIN` overrides before discovering Desktop, Appx and PATH binaries. Use `--no-shared-ws --apply` to remove the task and launcher.

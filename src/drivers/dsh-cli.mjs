@@ -32,7 +32,6 @@ export function createDshCliDriver({ config, logger = console, spawnProcess = sp
   const sessions = new Map();
   const connections = new Set();
   const active = new Map();
-  let cached;
   let closed = false;
 
   async function onMessage(connection, { id, method, params = {} }) {
@@ -138,7 +137,7 @@ export function createDshCliDriver({ config, logger = console, spawnProcess = sp
 
     async health() {
       try {
-        const identity = cached = await inspect(process.cwd());
+        const identity = await inspect(process.cwd());
         return { ok: true, authOk: identity.authOk, transport: "cli", version: identity.version };
       } catch (error) {
         return { ok: false, authOk: false, transport: "cli", detail: error.message };
@@ -147,14 +146,14 @@ export function createDshCliDriver({ config, logger = console, spawnProcess = sp
 
     async inspectBState({ cwd = process.cwd(), nativeSessionId } = {}) {
       const connection = sessions.get(cwd);
-      cached ??= await inspect(cwd);
       if (nativeSessionId && connection?.sessionId === nativeSessionId && !connection.rpc.ended) {
-        return { ...cached, b_thread: {
+        const catalog = await connection.rpc.call("models/list");
+        return { ...connection.identity, ...catalog, transport: "cli", b_thread: {
           id: nativeSessionId, model: connection.effectiveConfig.model, reasoningEffort: connection.effectiveConfig.effort,
           status: { type: connection.turn ? "active" : "idle" }, cwd,
         } };
       }
-      return cached;
+      return inspect(cwd);
     },
 
     async ensureSession({ cwd, existingSessionId, options = {} }) {

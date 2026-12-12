@@ -5,7 +5,6 @@ import { parseArgs } from "node:util";
 import { loadConfig, REPO_ROOT } from "./config.mjs";
 import { WORKER_NAMES, loadWorkerDriver } from "./drivers/registry.mjs";
 import { installLeader } from "./install-leader.mjs";
-import { resolveCodexBinary } from "./drivers/codex-app-server.mjs";
 import { applySharedWs, planSharedWs } from "./codex-shared-ws.mjs";
 
 const hosts = ["codex", "antigravity", "claude", "dsh"];
@@ -56,7 +55,10 @@ async function main() {
     dataDir: path.join(profileDir, "runtime"),
     auditEffectiveConfig,
   };
-  if (values["worker-bin"]) selected[b] = { ...selected[b], bin: values["worker-bin"] };
+  if (values["worker-bin"]) {
+    const bin = values["worker-bin"];
+    selected[b] = { ...selected[b], bin: fs.existsSync(bin) ? path.resolve(bin) : bin };
+  }
   const dshOptions = {
     portFile: values["dsh-port-file"],
     tokenFile: values["dsh-token-file"],
@@ -99,13 +101,11 @@ async function main() {
   if (sharedWs === undefined && (values.check || apply)) await checkWorker();
   let sharedWsPlan;
   if (sharedWs !== undefined) {
-    const resolved = resolveCodexBinary(selected.codex?.bin || process.env.A2A_CODEX_BIN);
-    const binary = fs.existsSync(resolved) ? path.resolve(resolved) : resolved;
-    sharedWsPlan = planSharedWs({ enable: sharedWs, rawPort: values["ws-port"], codex: selected.codex, binary });
+    sharedWsPlan = planSharedWs({ enable: sharedWs, rawPort: values["ws-port"], codex: selected.codex, profileDir });
     if (apply) {
       const codexHome = loadConfig({ codexHome: selected.codexHome }).codex.home;
       sharedWsPlan = await applySharedWs(sharedWsPlan, {
-        profile, profileDir, codex: selected.codex, binary, codexHome,
+        profile, profileDir, codex: selected.codex, codexHome,
         checkWorker: (wsUrl) => checkWorker({ wsUrl, wsTaskProfile: profile }),
       });
       selected.codex = { ...selected.codex };

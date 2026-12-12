@@ -88,8 +88,6 @@ export function loadConfig(overrides = {}) {
       sandbox: overrides.codexSandbox || fileCfg.codex?.sandbox || "workspace-write",
       approvalPolicy: overrides.codexApprovalPolicy || fileCfg.codex?.approvalPolicy || "on-request",
       approvalsReviewer: overrides.codexApprovalsReviewer || fileCfg.codex?.approvalsReviewer || "user",
-      defaultModel: fileCfg.codex?.defaultModel || "gpt-6.2-sol",
-      defaultEffort: fileCfg.codex?.defaultEffort || "low",
       disabledMcpServers: fileCfg.codex?.disabledMcpServers || ["dsh_a2a", "node_repl", "freecad"],
       disableHooks: fileCfg.codex?.disableHooks ?? true,
       enableDefaultRequestUserInput: fileCfg.codex?.enableDefaultRequestUserInput ?? true,

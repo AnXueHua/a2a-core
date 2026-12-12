@@ -5,7 +5,10 @@ export function createFakeDriver(name = "codex", opts = {}) {
   const turns = new Map(); // taskId -> { nativeSessionId, turnId, emit, waiters: Map<reqId, fn>, canceled }
   const calls = { startTurn: [], steerTurn: [], release: [] };
 
-  let bConfig = { model: opts.defaultModel || "gpt-6.2-sol", effort: opts.defaultEffort || "low" };
+  let bConfig = {
+    model: opts.defaultModel ?? (name === "codex" ? "gpt-6.2-sol" : ""),
+    effort: opts.defaultEffort ?? (name === "codex" ? "low" : ""),
+  };
 
   return {
     name,

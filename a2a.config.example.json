@@ -15,8 +15,6 @@
     "sandbox": "workspace-write",
     "approvalPolicy": "on-request",
     "approvalsReviewer": "user",
-    "defaultModel": "gpt-6.2-sol",
-    "defaultEffort": "low",
     "disabledMcpServers": [
       "dsh_a2a",
       "node_repl",

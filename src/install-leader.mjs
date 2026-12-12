@@ -143,7 +143,8 @@ export async function installLeader({
   const applyRule = apply && rulePath ? prepareRule(leader, rulePath) : () => false;
 
   if (leader === "codex") {
-    const binary = leaderBin || resolveCodexBinary();
+    // Appx discovery starts PowerShell, which may initialize user directories even in preview.
+    const binary = leaderBin || (apply ? resolveCodexBinary() : "codex");
     const envArgs = Object.entries(env).flatMap(([key, value]) => ["--env", `${key}=${value}`]);
     const addArgs = ["mcp", "add", SERVER, ...envArgs, "--", command, ...args];
     const result = { leader, mode: "codex-cli", scope: "current CODEX_HOME", command: [binary, ...addArgs], rulePath, applied: false };

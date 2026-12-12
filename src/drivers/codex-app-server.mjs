@@ -1,10 +1,11 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { A2AError } from "../core/constants.mjs";
+import { resolveWorkerDefaults } from "../core/policy.mjs";
 import { normalizePathKey } from "../config.mjs";
 import { ASK_COORDINATOR_TOOL, coordinatorAskEvent, createCoordinatorMcp } from "./coordinator-mcp.mjs";
 import { recoverSharedWs } from "../codex-shared-ws.mjs";
@@ -53,16 +54,32 @@ const WORKER_DEVELOPER_INSTRUCTIONS = [
   "Do not fabricate test results. Conclude every turn with JSON matching the required outputSchema.",
 ].join("\n");
 
-export function resolveCodexBinary(configuredPath = "") {
-  if (configuredPath && fs.existsSync(configuredPath)) return configuredPath;
-  if (process.env.CODEX_CLI_PATH && fs.existsSync(process.env.CODEX_CLI_PATH)) return process.env.CODEX_CLI_PATH;
+/** Query the current user's package each time so Desktop updates cannot leave a stale path. */
+function codexAppxLocation() {
+  if (process.platform !== "win32") return "";
+  try {
+    return execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
+      "[Console]::OutputEncoding = [Text.Encoding]::UTF8; Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1 -ExpandProperty InstallLocation",
+    ], { encoding: "utf8", timeout: 5000, windowsHide: true, stdio: ["ignore", "pipe", "ignore"] }).trim();
+  } catch {
+    return "";
+  }
+}
+
+/** Prefer stable overrides. Desktop-managed builds are selected by mtime on each launch. */
+export function resolveCodexBinary(configuredPath = "", appxLocation = codexAppxLocation) {
+  const usable = (file) => file && !/[\\/]OpenAI[\\/]Codex[\\/]bin[\\/][\da-f]{8,}[\\/]codex\.exe$/i.test(file) &&
+    fs.statSync(file, { throwIfNoEntry: false })?.isFile();
+  for (const candidate of [configuredPath, process.env.A2A_CODEX_BIN, process.env.CODEX_CLI_PATH]) {
+    if (usable(candidate)) return candidate;
+  }
 
   const userCfgPath = path.join(os.homedir(), ".codex", "config.toml");
   if (fs.existsSync(userCfgPath)) {
     try {
       const raw = fs.readFileSync(userCfgPath, "utf8");
       const m = /CODEX_CLI_PATH\s*=\s*['"]([^'"]+)['"]/.exec(raw);
-      if (m && fs.existsSync(m[1])) return m[1];
+      if (usable(m?.[1])) return m[1];
     } catch {
       /* ignore */
     }
@@ -70,20 +87,22 @@ export function resolveCodexBinary(configuredPath = "") {
 
   const localApp = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
   const binRoot = path.join(localApp, "OpenAI", "Codex", "bin");
+  const command = process.platform === "win32" ? "codex.exe" : "codex";
   if (fs.existsSync(binRoot)) {
     const candidates = [];
     for (const ent of fs.readdirSync(binRoot, { withFileTypes: true })) {
       if (!ent.isDirectory()) continue;
-      const exe = path.join(binRoot, ent.name, process.platform === "win32" ? "codex.exe" : "codex");
-      if (fs.existsSync(exe)) {
-        candidates.push({ exe, mtime: fs.statSync(exe).mtimeMs });
-      }
+      const exe = path.join(binRoot, ent.name, command);
+      const stat = fs.statSync(exe, { throwIfNoEntry: false });
+      if (stat?.isFile()) candidates.push({ exe, mtime: stat.mtimeMs });
     }
     candidates.sort((a, b) => b.mtime - a.mtime);
     if (candidates.length > 0) return candidates[0].exe;
   }
 
-  return process.platform === "win32" ? "codex.exe" : "codex";
+  const location = appxLocation();
+  const packaged = location && path.join(location, "app", "resources", "codex.exe");
+  return usable(packaged) ? packaged : command;
 }
 
 function toSandboxPolicy(sandbox, cwd) {
@@ -617,6 +636,30 @@ export function createCodexAppServerDriver({ config, logger = console }) {
     child?.kill();
   }
 
+  /** Keep completed pages if an older server fails mid-list or repeats a cursor. */
+  async function listModels() {
+    const models = [];
+    const seen = new Set();
+    let cursor;
+    do {
+      const page = await rpcCall("model/list", cursor ? { cursor } : {}).catch(() => null);
+      if (!Array.isArray(page?.data)) break;
+      models.push(...page.data);
+      cursor = page.nextCursor;
+      if (seen.has(cursor)) break;
+      seen.add(cursor);
+    } while (cursor);
+    return models;
+  }
+
+  /** Direct callers can omit fields. The engine already resolved both, including empty offline values. */
+  async function dispatchDefaults(driver, options, forTurn) {
+    const model = options.model || codexCfg.defaultModel;
+    const effort = options.effort || codexCfg.defaultEffort;
+    const discover = (options.model == null && !model) || (forTurn && options.effort == null && !effort);
+    return resolveWorkerDefaults({ model, effort }, discover ? await driver.inspectBState() : null);
+  }
+
   async function ensureConnected() {
     if (connectPromise) return connectPromise;
     // Wait for a closing socket to retire its active turns before assigning a new generation.
@@ -764,8 +807,8 @@ export function createCodexAppServerDriver({ config, logger = console }) {
 
     async inspectBState({ nativeSessionId = "" } = {}) {
       await ensureConnected();
-      const [modelsRes, cfgRes] = await Promise.all([
-        rpcCall("model/list", {}).catch(() => ({ data: [] })),
+      const [catalog, cfgRes] = await Promise.all([
+        listModels(),
         rpcCall("config/read", {}).catch(() => ({ config: {} })),
       ]);
       let bThread = null;
@@ -782,17 +825,14 @@ export function createCodexAppServerDriver({ config, logger = console }) {
           };
         }
       }
-      const models = Array.isArray(modelsRes?.data)
-        ? modelsRes.data
-            .filter((m) => !m.hidden)
-            .map((m) => ({
-              id: m.id,
-              displayName: m.displayName,
-              isDefault: Boolean(m.isDefault),
-              defaultReasoningEffort: m.defaultReasoningEffort,
-              supportedReasoningEfforts: (m.supportedReasoningEfforts || []).map((e) => e.reasoningEffort),
-            }))
-        : [];
+      const models = catalog.filter((m) => !m.hidden).map((m) => ({
+        id: m.id,
+        displayName: m.displayName,
+        isDefault: Boolean(m.isDefault),
+        defaultReasoningEffort: m.defaultReasoningEffort,
+        supportedReasoningEfforts: (m.supportedReasoningEfforts || []).map((e) =>
+          typeof e === "string" ? e : e.reasoningEffort),
+      }));
       return {
         codexHome: codexCfg.home,
         b_config: {
@@ -808,7 +848,7 @@ export function createCodexAppServerDriver({ config, logger = console }) {
       await ensureConnected();
       const approvalPolicy = options.approvalPolicy || codexCfg.approvalPolicy;
       const sandbox = options.sandbox || codexCfg.sandbox;
-      const model = options.model || codexCfg.defaultModel;
+      const { model } = await dispatchDefaults(this, options, false);
       const params = {
         cwd, model, sandbox, approvalPolicy,
         approvalsReviewer: codexCfg.approvalsReviewer,
@@ -876,6 +916,7 @@ export function createCodexAppServerDriver({ config, logger = console }) {
 
     async startTurn({ taskId, nativeSessionId, instruction, context = "", cwd, options = {}, emit }) {
       await ensureConnected();
+      const { model, effort } = await dispatchDefaults(this, options, true);
       const fullPrompt = context ? `Context:\n${context}\n\nTask:\n${instruction}` : instruction;
       activeByThread.set(nativeSessionId, {
         taskId,
@@ -896,8 +937,8 @@ export function createCodexAppServerDriver({ config, logger = console }) {
           threadId: nativeSessionId,
           input: [{ type: "text", text: fullPrompt, text_elements: [] }],
           cwd,
-          model: options.model || codexCfg.defaultModel,
-          effort: options.effort || codexCfg.defaultEffort,
+          model,
+          effort,
           approvalPolicy: options.approvalPolicy || codexCfg.approvalPolicy,
           approvalsReviewer: codexCfg.approvalsReviewer,
           sandboxPolicy: toSandboxPolicy(options.sandbox || codexCfg.sandbox, cwd),

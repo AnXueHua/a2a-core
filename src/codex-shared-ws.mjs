@@ -1,4 +1,5 @@
 import { execFile, spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { createServer } from "node:net";
 import path from "node:path";
@@ -10,6 +11,14 @@ const environmentVariable = "CODEX_APP_SERVER_WS_URL";
 const taskPrefix = "A2A-Codex-Shared-AppServer";
 const loopbackUrl = (port) => `ws://127.0.0.1:${port}`;
 const encode = (script) => Buffer.from(script, "utf16le").toString("base64");
+const launcherPath = (profileDir) => path.join(profileDir, "shared-ws-launcher.ps1");
+const launcherArgs = (file) =>
+  ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass", "-File", file];
+
+function normalizeOverride(binary) {
+  if (!binary) return "";
+  return /[\\/]/.test(binary) || fs.existsSync(binary) ? path.resolve(binary) : binary;
+}
 
 function powershell(script, data) {
   const json = Buffer.from(JSON.stringify(data), "utf8").toString("base64");
@@ -108,7 +117,7 @@ export async function recoverSharedWs({ url, binary, codexHome, taskProfile, sig
 }
 
 /** Describe the user-scoped changes without probing a port or invoking Windows tools. */
-export function planSharedWs({ enable, rawPort, codex, binary }) {
+export function planSharedWs({ enable, rawPort, codex, profileDir }) {
   if (rawPort !== undefined && (!enable || !/^\d+$/.test(rawPort) || Number(rawPort) < 1 || Number(rawPort) > 65535)) {
     throw new Error("--ws-port requires --shared-ws and a port from 1 to 65535");
   }
@@ -124,7 +133,7 @@ export function planSharedWs({ enable, rawPort, codex, binary }) {
       name: taskPrefix + "-<user SID>",
       action: enable ? "register-and-start" : "stop-and-remove",
       trigger: "user-logon",
-      command: enable ? [binary, ...serverArgs(wsUrl)] : null,
+      command: enable ? ["powershell.exe", ...launcherArgs(launcherPath(profileDir))] : null,
     },
     applied: false,
   };
@@ -168,57 +177,55 @@ const removeTask = `
   if ($task) { Unregister-ScheduledTask -InputObject $task -Confirm:$false }
 `;
 
-/**
- * Apply the single per-user Desktop endpoint on Windows. Keep the chosen endpoint on
- * repeated installs. A different profile or port requires disabling its owner first.
- */
-export async function applySharedWs(plan, { profile, profileDir, codex, binary, codexHome, checkWorker }) {
-  const pidFile = path.join(profileDir, "shared-ws-process.json");
-  // Read ownership from the task as well as the config so a failed config write can be recovered.
-  const state = await powershell(`${findTask}
-    if ($task) {
-      $prefix = 'a2a-core:' + $data.profile + ':'
-      if (!$task.Description.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
-        throw 'Shared Codex task belongs to another profile.'
-      }
-      $task.Description.Substring($prefix.Length)
-    }
-  `, { profile, wsUrl: null });
-  const taskUrl = state.stdout.trim();
-  if (taskUrl && !/^ws:\/\/127\.0\.0\.1:\d{1,5}$/.test(taskUrl)) {
-    throw new Error("Shared Codex task has invalid endpoint metadata");
-  }
-  const previousUrl = taskUrl || (codex?.wsTaskProfile ? codex.wsUrl : null);
-  if (plan.action === "disable") {
-    await powershell(`${findTask}
-      ${removeTask}
-      if ($data.wsUrl -and [Environment]::GetEnvironmentVariable('${environmentVariable}', 'User') -eq $data.wsUrl) {
-        ${broadcastEnvironment}
-      }
-    `, { profile, wsUrl: previousUrl || codex?.wsUrl || null, pidFile, value: null });
-    return { ...plan, applied: true };
-  }
-
-  const wsUrl = previousUrl || loopbackUrl(await probePort("127.0.0.1", plan.port ?? 0));
-  if (previousUrl && plan.port && loopbackUrl(plan.port) !== previousUrl) {
-    throw new Error("Disable shared WebSocket before changing its port");
-  }
-  const data = { profile, wsUrl, pidFile, binary, codexHome, value: wsUrl };
-  await powershell(`${findTask}
-    if ($task -and $task.Description -ne $description) { throw 'Disable the existing shared Codex profile first.' }
-    if (!$task -and [Environment]::GetEnvironmentVariable('${environmentVariable}', 'User') -and
-        [Environment]::GetEnvironmentVariable('${environmentVariable}', 'User') -ne $data.wsUrl) {
-      throw 'CODEX_APP_SERVER_WS_URL already belongs to another endpoint.'
-    }
-  `, data);
-  if (!taskUrl && previousUrl) await probePort("127.0.0.1", Number(new URL(wsUrl).port || 80));
-  fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
-  const launcherData = Buffer.from(JSON.stringify({ ...data, args: serverArgs(wsUrl).join(" ") }), "utf8").toString("base64");
-  const launcher = encode(`
+// Replace the script atomically so a concurrent logon cannot read a partial file.
+function writeLauncher(file, data) {
+  const launcherData = Buffer.from(JSON.stringify(data), "utf8").toString("base64");
+  const launcher = `
     $ErrorActionPreference = 'Stop'
     $data = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${launcherData}')) | ConvertFrom-Json
+
+    function Resolve-CodexOverride($candidate) {
+      if (!$candidate) { return }
+      if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+        $candidate = (Get-Item -LiteralPath $candidate).FullName
+      } elseif ($candidate -notmatch '[\\\\/]') {
+        $candidate = (Get-Command -Name $candidate -CommandType Application -ErrorAction SilentlyContinue |
+          Select-Object -First 1).Path
+      } else { return }
+      # Desktop-managed install directories can disappear on update.
+      if ($candidate -and $candidate -notmatch '[\\\\/]OpenAI[\\\\/]Codex[\\\\/]bin[\\\\/][0-9a-f]{8,}[\\\\/]codex\\.exe$' -and
+          $candidate -notmatch '[\\\\/]OpenAI\\.Codex_[^\\\\/]+[\\\\/]app[\\\\/]resources[\\\\/]codex\\.exe$') {
+        return $candidate
+      }
+    }
+
+    function Resolve-CodexBinary($overrides) {
+      foreach ($override in $overrides) {
+        $candidate = Resolve-CodexOverride $override
+        if ($candidate) { return $candidate }
+      }
+      $localAppData = $env:LOCALAPPDATA
+      if (!$localAppData) { $localAppData = [Environment]::GetFolderPath('LocalApplicationData') }
+      if ($localAppData) {
+        $binDir = Join-Path $localAppData 'OpenAI\\Codex\\bin'
+        $latest = Get-ChildItem -LiteralPath $binDir -Directory -ErrorAction SilentlyContinue | ForEach-Object {
+          Get-Item -LiteralPath (Join-Path $_.FullName 'codex.exe') -ErrorAction SilentlyContinue
+        } | Where-Object { !$_.PSIsContainer } | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+        if ($latest) { return $latest.FullName }
+      }
+      if (Get-Command Get-AppxPackage -ErrorAction SilentlyContinue) {
+        $packages = Get-AppxPackage -Name 'OpenAI.Codex' -ErrorAction SilentlyContinue | Sort-Object Version -Descending
+        foreach ($package in $packages) {
+          if (!$package.InstallLocation) { continue }
+          $candidate = Join-Path $package.InstallLocation 'app\\resources\\codex.exe'
+          if (Test-Path -LiteralPath $candidate -PathType Leaf) { return $candidate }
+        }
+      }
+      return 'codex.exe'
+    }
+
     $info = New-Object Diagnostics.ProcessStartInfo
-    $info.FileName = $data.binary
+    $info.FileName = Resolve-CodexBinary @($data.binary, $env:A2A_CODEX_BIN, $data.environmentBinary)
     $info.Arguments = $data.args
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
@@ -233,28 +240,98 @@ export async function applySharedWs(plan, { profile, profileDir, codex, binary, 
     } finally {
       if (!$proc.HasExited) { $proc.Kill() }
     }
-  `);
+  `;
+  const temporary = file + "." + randomUUID() + ".tmp";
+  try {
+    fs.writeFileSync(temporary, launcher, { mode: 0o600, flag: "wx" });
+    fs.renameSync(temporary, file);
+  } finally {
+    fs.rmSync(temporary, { force: true });
+  }
+}
+
+/**
+ * Apply the single per-user Desktop endpoint on Windows. Reuse its endpoint on
+ * repeated installs. A different profile or port requires disabling its owner first.
+ * The Windows and readiness operations are injectable for isolated tests.
+ */
+export async function applySharedWs(plan, {
+  profile, profileDir, codex, codexHome, checkWorker,
+  runPowerShell = powershell, waitUntilReady = waitForSharedWs,
+}) {
+  const pidFile = path.join(profileDir, "shared-ws-process.json");
+  const file = launcherPath(profileDir);
+  // Read ownership from the task as well as the config so a failed config write can be recovered.
+  const state = await runPowerShell(`${findTask}
+    if ($task) {
+      $prefix = 'a2a-core:' + $data.profile + ':'
+      if (!$task.Description.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Shared Codex task belongs to another profile.'
+      }
+      $task.Description.Substring($prefix.Length)
+    }
+  `, { profile, wsUrl: null });
+  const taskUrl = state.stdout.trim();
+  if (taskUrl && !/^ws:\/\/127\.0\.0\.1:\d{1,5}$/.test(taskUrl)) {
+    throw new Error("Shared Codex task has invalid endpoint metadata");
+  }
+  const previousUrl = taskUrl || (codex?.wsTaskProfile ? codex.wsUrl : null);
+  if (plan.action === "disable") {
+    await runPowerShell(`${findTask}
+      ${removeTask}
+      if ($data.wsUrl -and [Environment]::GetEnvironmentVariable('${environmentVariable}', 'User') -eq $data.wsUrl) {
+        ${broadcastEnvironment}
+      }
+    `, { profile, wsUrl: previousUrl || codex?.wsUrl || null, pidFile, value: null });
+    fs.rmSync(file, { force: true });
+    return { ...plan, applied: true };
+  }
+
+  const wsUrl = previousUrl || loopbackUrl(await probePort("127.0.0.1", plan.port ?? 0));
+  if (previousUrl && plan.port && loopbackUrl(plan.port) !== previousUrl) {
+    throw new Error("Disable shared WebSocket before changing its port");
+  }
+  const data = { profile, wsUrl, pidFile, value: wsUrl };
+  await runPowerShell(`${findTask}
+    if ($task -and $task.Description -ne $description) { throw 'Disable the existing shared Codex profile first.' }
+    if (!$task -and [Environment]::GetEnvironmentVariable('${environmentVariable}', 'User') -and
+        [Environment]::GetEnvironmentVariable('${environmentVariable}', 'User') -ne $data.wsUrl) {
+      throw 'CODEX_APP_SERVER_WS_URL already belongs to another endpoint.'
+    }
+  `, data);
+  if (!taskUrl && previousUrl) await probePort("127.0.0.1", Number(new URL(wsUrl).port || 80));
+  fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 });
+  const args = launcherArgs(file);
+  writeLauncher(file, {
+    wsUrl, pidFile, codexHome,
+    binary: normalizeOverride(codex?.bin),
+    environmentBinary: normalizeOverride(process.env.A2A_CODEX_BIN),
+    args: serverArgs(wsUrl).join(" "),
+  });
   let created = false;
   try {
-    if (!taskUrl) {
-      await powershell(`${findTask}
+    await runPowerShell(`${findTask}
+      $action = New-ScheduledTaskAction -Execute (Join-Path $PSHOME 'powershell.exe') -Argument $data.arguments
+      if ($data.existingTask) {
+        if (!$task -or $task.Description -ne $description) { throw 'Shared Codex task changed before update.' }
+        Set-ScheduledTask -TaskName $name -TaskPath '\\' -Action $action | Out-Null
+      } else {
         if ($task) { throw 'The shared Codex task was registered by another installer.' }
-        $action = New-ScheduledTaskAction -Execute (Join-Path $PSHOME 'powershell.exe') -Argument $data.arguments
         $trigger = New-ScheduledTaskTrigger -AtLogOn -User $identity.Name
         $principal = New-ScheduledTaskPrincipal -UserId $identity.Name -LogonType Interactive -RunLevel Limited
         $settings = New-ScheduledTaskSettingsSet -Hidden -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
         $settings.Priority = 4
         Register-ScheduledTask -TaskName $name -TaskPath '\\' -Description $description -Action $action -Trigger $trigger -Principal $principal -Settings $settings | Out-Null
-      `, { ...data, arguments: `-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand ${launcher}` });
-      created = true;
-    }
-    await powershell(`${findTask}
+      }
+    `, { ...data, existingTask: Boolean(taskUrl), arguments: `${args.slice(0, -1).join(" ")} "${file}"` });
+    created = !taskUrl;
+    await runPowerShell(`${findTask}
       if (!$task -or $task.Description -ne $description) { throw 'Shared Codex task changed before startup.' }
       if ($task.State -eq 'Disabled') { Enable-ScheduledTask -InputObject $task | Out-Null }
       if ($task.State -ne 'Running') { Start-ScheduledTask -InputObject $task }
     `, data);
-    await waitForSharedWs(wsUrl);
-    await powershell(`${readManagedProcess}
+    await waitUntilReady(wsUrl);
+    await runPowerShell(`${readManagedProcess}
       if (!$managed) { throw 'The ready endpoint has no managed Codex process.' }
       $localAddress = $data.wsUrl.Substring('ws://'.Length)
       $listener = & (Join-Path $env:SystemRoot 'System32\\netstat.exe') -ano -p tcp | Where-Object {
@@ -265,11 +342,12 @@ export async function applySharedWs(plan, { profile, profileDir, codex, binary, 
       if (!$listener) { throw 'The listening port is not owned by the managed Codex process.' }
     `, data);
     await checkWorker(wsUrl);
-    await powershell(broadcastEnvironment, data);
+    await runPowerShell(broadcastEnvironment, data);
   } catch (err) {
     if (created) {
       try {
-        await powershell(`${findTask}\n${removeTask}`, data);
+        await runPowerShell(`${findTask}\n${removeTask}`, data);
+        fs.rmSync(file, { force: true });
       } catch (cleanupError) {
         throw new Error(`${err.message}\nShared Codex task cleanup failed: ${cleanupError.message}`);
       }
@@ -278,6 +356,6 @@ export async function applySharedWs(plan, { profile, profileDir, codex, binary, 
   }
   return { ...plan, wsUrl, port: Number(new URL(wsUrl).port || 80),
     environment: { ...plan.environment, value: wsUrl },
-    scheduledTask: { ...plan.scheduledTask, command: [binary, ...serverArgs(wsUrl)] },
+    scheduledTask: { ...plan.scheduledTask, command: ["powershell.exe", ...args] },
     applied: true };
 }

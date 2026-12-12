@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import { A2AError, ALL_STATES, DEFAULT_MAX_WAIT_MS, isTerminalState } from "./constants.mjs";
-import { validateDriverPolicy, validateWorkspaceCwd } from "./policy.mjs";
+import { resolveWorkerDefaults, validateDriverPolicy, validateWorkspaceCwd } from "./policy.mjs";
 import { captureWorkspaceStatus, diffWorkspaceSnapshots } from "./workspace.mjs";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -891,22 +891,34 @@ export function createA2AEngine({ config, ledger, logger = console }) {
         sessionRow = sync.session;
       }
 
-      const resolvedModel = policy.model || sessionRow?.configured_model || "";
-      const resolvedEffort = policy.effort || sessionRow?.configured_effort || "";
-
-      // A complete explicit pair or a confirmed session can dispatch without model discovery.
+      const model = policy.model || sessionRow?.configured_model;
+      const effort = policy.effort || sessionRow?.configured_effort;
       const confirmed = (policy.model && policy.effort) ||
-        (resolvedModel && resolvedEffort && sessionRow?.confirmed_by_user);
-      if (config.requireSessionConfig && !confirmed && typeof driver.inspectBState === "function") {
-        bState ??= await driver.inspectBState({ nativeSessionId: sessionRow?.native_session_id || "", cwd });
-        if (Array.isArray(bState?.models) && bState.models.length > 0) {
-          throw new A2AError(
-            "session_model_unconfirmed",
-            "Confirm B-side model and effort with the user via a2a_session(action='configure') or pass explicit model and effort",
-            { b_state: bState },
-          );
+        (model && effort && sessionRow?.confirmed_by_user);
+      const needsConfirmation = config.requireSessionConfig && !confirmed;
+      const preferredModel = model || config[driverName]?.defaultModel;
+      const preferredEffort = effort || config[driverName]?.defaultEffort;
+      if (!bState && typeof driver.inspectBState === "function" &&
+          (needsConfirmation || !preferredModel || !preferredEffort)) {
+        try {
+          bState = await driver.inspectBState({ nativeSessionId: sessionRow?.native_session_id || "", cwd });
+        } catch (error) {
+          // Optional discovery must not prevent an offline driver from using native defaults.
+          if (needsConfirmation) throw error;
         }
       }
+      if (needsConfirmation && Array.isArray(bState?.models) && bState.models.length) {
+        throw new A2AError(
+          "session_model_unconfirmed",
+          "Confirm B-side model and effort with the user via a2a_session(action='configure') or pass explicit model and effort",
+          { b_state: bState },
+        );
+      }
+
+      const defaults = resolveWorkerDefaults({ model: preferredModel, effort: preferredEffort }, bState);
+      const { model: resolvedModel, effort: resolvedEffort } = validateDriverPolicy(config, driverName, {
+        ...policy, ...defaults,
+      });
 
       const taskId = crypto.randomUUID();
       const now = Date.now();
@@ -924,8 +936,8 @@ export function createA2AEngine({ config, ledger, logger = console }) {
           workspace_key: workspaceKey,
           instruction,
           context,
-          model: resolvedModel || (driverName === "codex" ? config.codex.defaultModel : ""),
-          effort: resolvedEffort || (driverName === "codex" ? config.codex.defaultEffort : ""),
+          model: resolvedModel,
+          effort: resolvedEffort,
           sandbox: policy.sandbox,
           approval_policy: policy.approvalPolicy,
           state: "QUEUED",

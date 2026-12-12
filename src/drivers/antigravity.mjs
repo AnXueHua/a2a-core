@@ -7,6 +7,7 @@ import { coordinatorAskEvent, createCoordinatorMcp } from "./coordinator-mcp.mjs
 import { createStdioRpc } from "./stdio-rpc.mjs";
 import { parseStructuredTurn, structuredTurnPrompt } from "./structured-turn.mjs";
 
+/** Check the managed installation on each connection so reconnects can use PATH after a relocation. */
 function resolveBinary(config) {
   const local = process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, "agy", "bin", "agy.exe");
   return config.antigravity?.bin || process.env.A2A_ANTIGRAVITY_BIN || (local && existsSync(local) ? local : "agy");
@@ -64,12 +65,10 @@ function isCoordinatorTool(tool) {
 }
 
 export function createAntigravityDriver({ config, logger = console, spawnProcess = spawn }) {
-  const bin = resolveBinary(config);
   const sessions = new Map();
   const connections = new Set();
   const active = new Map();
   const completions = new Set();
-  let cachedCatalog;
   let closed = false;
 
   function emit(entry, event) {
@@ -161,7 +160,7 @@ export function createAntigravityDriver({ config, logger = console, spawnProcess
   async function connect(cwd, existingSessionId, { probe = false } = {}) {
     if (closed) throw new A2AError("driver_shutdown", "Antigravity driver is closed");
     const connection = { cwd, state: {} };
-    const child = spawnProcess(bin, ["acp", "--stdio", "--sandbox"], {
+    const child = spawnProcess(resolveBinary(config), ["acp", "--stdio", "--sandbox"], {
       cwd, env: { ...process.env, A2A_WORKER_ROLE: "antigravity" },
       stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
     });
@@ -200,7 +199,6 @@ export function createAntigravityDriver({ config, logger = console, spawnProcess
         connection.sessionId = connection.state?.sessionId;
       }
       if (!connection.sessionId) throw new A2AError("worker_session_missing", "Antigravity returned no session ID");
-      cachedCatalog = catalog(connection.state, connection.identity);
       return connection;
     } catch (error) {
       await closeConnection(connection);
@@ -276,7 +274,6 @@ export function createAntigravityDriver({ config, logger = console, spawnProcess
           status: { type: current.turn ? "active" : "idle" }, cwd,
         } };
       }
-      if (!nativeSessionId && cachedCatalog) return cachedCatalog;
       const probe = await connect(cwd, nativeSessionId, { probe: true });
       try {
         const details = catalog(probe.state, probe.identity);

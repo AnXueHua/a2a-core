@@ -16,7 +16,9 @@ import { waitForSharedWs } from "../src/codex-shared-ws.mjs";
 import { loadWorkerDriver, WORKER_NAMES } from "../src/drivers/registry.mjs";
 import { createA2AEngine } from "../src/core/engine.mjs";
 import { validateDriverPolicy, validateWorkspaceCwd } from "../src/core/policy.mjs";
-import { auditEffectiveThreadSettings, createCodexAppServerDriver } from "../src/drivers/codex-app-server.mjs";
+import { auditEffectiveThreadSettings, createCodexAppServerDriver, resolveCodexBinary } from "../src/drivers/codex-app-server.mjs";
+import "./antigravity-update.test.mjs";
+import "./launcher.test.mjs";
 import { captureWorkspaceStatus, diffWorkspaceSnapshots } from "../src/core/workspace.mjs";
 import { openLedger } from "../src/core/ledger.mjs";
 import { assertWorkerDriver } from "../src/drivers/driver.mjs";
@@ -853,6 +855,128 @@ function fixture(t, registerCleanup = true) {
   return { root, userHome, workspace };
 }
 
+test("Codex reselects Desktop builds, then Appx and PATH, while respecting stable overrides", (t) => {
+  const { userHome } = fixture(t);
+  const original = process.env;
+  process.env = { ...original, HOME: userHome, USERPROFILE: userHome, LOCALAPPDATA: userHome };
+  t.after(() => { process.env = original; });
+  delete process.env.A2A_CODEX_BIN;
+  delete process.env.CODEX_CLI_PATH;
+  const command = process.platform === "win32" ? "codex.exe" : "codex";
+  const appx = () => path.join(userHome, "package");
+  const packaged = path.join(appx(), "app", "resources", "codex.exe");
+  const touch = (file) => {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, "");
+    return file;
+  };
+  assert.equal(resolveCodexBinary("", appx), command);
+  touch(packaged);
+  assert.equal(resolveCodexBinary("", appx), packaged);
+  const build = (hash) => touch(path.join(userHome, "OpenAI", "Codex", "bin", hash, command));
+  const older = build("79f2a96ec42073e9");
+  assert.equal(resolveCodexBinary("", appx), older);
+  fs.utimesSync(older, 1, 1);
+  const newer = build("0c5c13f43ecf19fd");
+  assert.equal(resolveCodexBinary(process.platform === "win32" ? older : "", appx), newer);
+  assert.equal(resolveCodexBinary(process.execPath, appx), process.execPath);
+});
+
+test("Codex discovers later model pages and forwards the default model and effort to the wire", async (t) => {
+  const { cfg, engine, repoA, cleanup } = makeTempSetup();
+  const cursors = [];
+  const requests = {};
+  const server = mockWebSocketServer((peer, { id, method, params }) => {
+    if (id === undefined) return;
+    requests[method] = params;
+    let result = {};
+    if (method === "account/read") result = { account: { type: "apiKey" } };
+    if (method === "model/list") {
+      cursors.push(params.cursor);
+      result = params.cursor ? { data: [{ id: "gpt-6.3-astra", isDefault: true,
+        defaultReasoningEffort: "persistent", supportedReasoningEfforts: ["high", { reasoningEffort: "persistent" }] }],
+        nextCursor: "second" } : { data: [{ id: "hidden", hidden: true }, { id: "first" }], nextCursor: "second" };
+    }
+    if (method === "thread/start") result = { thread: { id: "catalog-thread" } };
+    if (method === "turn/start") result = { turn: { id: "catalog-turn" } };
+    peer.send({ id, result });
+  });
+  cfg.requireSessionConfig = false;
+  cfg.auditEffectiveConfig = cfg.codex.auditEffectiveConfig = false;
+  cfg.codex.wsUrl = "ws://127.0.0.1:" + await server.listen();
+  const driver = createCodexAppServerDriver({ config: cfg });
+  engine.registerDriver(driver);
+  t.after(async () => {
+    await engine.shutdown();
+    await server.close();
+    cleanup();
+  });
+  const { models } = await driver.inspectBState();
+  assert.deepEqual(models.map((m) => m.id), ["first", "gpt-6.3-astra"]);
+  assert.deepEqual(models[1].supportedReasoningEfforts, ["high", "persistent"]);
+  assert.deepEqual(cursors, [undefined, "second"]);
+  await engine.taskSend({ cwd: repoA, instruction: "discover", idempotency_key: "catalog-default" });
+  assert.equal(requests["thread/start"].model, "gpt-6.3-astra");
+  assert.equal(requests["turn/start"].model, "gpt-6.3-astra");
+  assert.equal(requests["turn/start"].effort, "persistent");
+  delete requests["thread/start"];
+  delete requests["turn/start"];
+  const direct = await driver.ensureSession({ cwd: repoA });
+  await driver.startTurn({ taskId: "direct", nativeSessionId: direct.nativeSessionId, cwd: repoA,
+    instruction: "direct discovery", emit() {} });
+  assert.equal(requests["thread/start"].model, "gpt-6.3-astra");
+  assert.equal(requests["turn/start"].effort, "persistent");
+});
+
+test("implicit dispatch resolves each field by driver and validates discovered defaults", async (t) => {
+  const { cfg, engine, repoA, dir, cleanup } = makeTempSetup();
+  cfg.requireSessionConfig = false;
+  const driver = createFakeDriver();
+  engine.registerDriver(driver);
+  t.after(async () => { await engine.shutdown(); cleanup(); });
+  const state = {
+    b_config: { model: "configured", effort: "persistent" }, model: "active", effort: "native",
+    models: [{ id: "active", defaultReasoningEffort: "medium" }, { id: "catalog", isDefault: true }],
+  };
+  driver.inspectBState = async () => state;
+  let count = 0;
+  const send = async (model, effort) => {
+    const sent = await engine.taskSend({ cwd: repoA, instruction: "resolve", idempotency_key: "defaults-" + ++count });
+    await engine.taskWait({ task_id: sent.task_id, wait_ms: 3000 });
+    const options = driver.calls.startTurn.at(-1).options;
+    assert.deepEqual([options.model, options.effort], [model, effort]);
+  };
+  assert.equal(cfg.codex.defaultModel, undefined);
+  assert.equal(cfg.codex.defaultEffort, undefined);
+  await send("configured", "persistent");
+  state.b_config = {};
+  await send("active", "medium");
+  state.model = "";
+  await send("catalog", "native");
+  cfg.codex.allowedModels = ["other"];
+  await assert.rejects(send(), { code: "policy_denied" });
+  delete cfg.codex.allowedModels;
+
+  const configPath = path.join(dir, "config.json");
+  const previous = process.env.A2A_CONFIG_FILE;
+  try {
+    process.env.A2A_CONFIG_FILE = configPath;
+    fs.writeFileSync(configPath, JSON.stringify({ codex: { defaultModel: "active" } }));
+    cfg.codex = loadConfig().codex;
+    await send("active", "medium");
+    fs.writeFileSync(configPath, JSON.stringify({ codex: { defaultModel: "explicit", defaultEffort: "custom" } }));
+    cfg.codex = loadConfig().codex;
+  } finally {
+    if (previous === undefined) delete process.env.A2A_CONFIG_FILE;
+    else process.env.A2A_CONFIG_FILE = previous;
+  }
+  driver.inspectBState = async () => { throw new Error("offline"); };
+  await send("explicit", "custom");
+  delete cfg.codex.defaultModel;
+  delete cfg.codex.defaultEffort;
+  await send("", "");
+});
+
 function runSetup({ userHome, workspace }, args) {
   return spawnSync(process.execPath, [installer, "--workspace", workspace, ...args], {
     cwd: workspace,
@@ -941,7 +1065,10 @@ test("shared WebSocket setup previews both directions without starting a worker 
   });
   assert.equal(enable.scheduledTask.action, "register-and-start");
   assert.equal(enable.scheduledTask.trigger, "user-logon");
-  assert.deepEqual(enable.scheduledTask.command, [process.execPath, "app-server", "--listen", enable.wsUrl, "--disable", "hooks"]);
+  assert.deepEqual(enable.scheduledTask.command, [
+    "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass",
+    "-File", path.join(context.userHome, ".a2a-core", "profiles", "antigravity-codex", "shared-ws-launcher.ps1"),
+  ]);
   assert.equal(preview("--shared-ws").wsUrl, "ws://127.0.0.1:<free-port>");
   const disable = preview("--no-shared-ws");
   assert.equal(disable.wsUrl, null);
@@ -1919,6 +2046,9 @@ test("Antigravity ACP inspects, isolates HTTP asks, forwards permissions, resume
   ]);
   assert.deepEqual(catalog.models[0].supportedReasoningEfforts, ["low", "high"]);
   assert.equal(catalog.modes.availableModes[0].id, "plan");
+  const previousProbe = child;
+  await driver.inspectBState({ cwd });
+  assert.notEqual(child, previousProbe, "new inspections must refresh the ACP catalog");
   const options = { model: "agy-model", effort: "high", sandbox: "read-only", approvalPolicy: "on-request" };
   const session = await driver.ensureSession({ cwd, options });
   assert.equal(session.effectiveConfig.mode, "plan");
@@ -1989,9 +2119,11 @@ test("Antigravity ACP inspects, isolates HTTP asks, forwards permissions, resume
 test("DSH CLI stdio inspects, applies sandbox, handles live replies and steer, and resumes a canceled turn", { timeout: 15_000 }, async (t) => {
   const { createDshCliDriver } = await import("../src/drivers/dsh-cli.mjs");
   const { repoA: cwd, cfg, cleanup } = makeTempSetup();
+  let probes = 0;
   const driver = createDshCliDriver({
     config: { ...cfg, dsh: { profile: "headless-test", bin: process.execPath } },
     spawnProcess: mockWorkerSpawn("cli", (bin, args, options) => {
+      probes++;
       assert.equal(bin, process.execPath);
       assert.deepEqual(args.slice(0, 3), ["--profile", "headless-test", "--patch"]);
       assert.ok(args[3].startsWith(cfg.dataDir));
@@ -2004,6 +2136,8 @@ test("DSH CLI stdio inspects, applies sandbox, handles live replies and steer, a
     cleanup();
   });
   assert.equal((await driver.inspectBState({ cwd })).models[0].id, "deepseek-test");
+  await driver.inspectBState({ cwd });
+  assert.equal(probes, 2, "new inspections must refresh the DSH catalog");
   const session = await driver.ensureSession({ cwd, options: { sandbox: "read-only", approvalPolicy: "on-request" } });
   assert.equal(session.effectiveConfig.approvalPolicy, "ask");
   const { nativeSessionId } = session;

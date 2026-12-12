@@ -29,6 +29,17 @@ export function validateWorkspaceCwd(rawCwd) {
   }
 }
 
+/** Fill missing fields from the worker, using the effort of the selected catalog entry only. */
+export function resolveWorkerDefaults({ model, effort }, state) {
+  const models = Array.isArray(state?.models) ? state.models : [];
+  const selected = model || state?.b_config?.model || state?.model || models.find((item) => item.isDefault)?.id;
+  return {
+    model: selected || undefined,
+    effort: effort || state?.b_config?.effort || models.find((item) => item.id === selected)?.defaultReasoningEffort ||
+      state?.effort || undefined,
+  };
+}
+
 // Driver defaults apply before auditing so an invalid configured default is rejected too.
 export function validateDriverPolicy(config, driverName, requested = {}) {
   const driverCfg = config[driverName] ?? {};
