@@ -50,9 +50,7 @@
 | Key | Default | Description |
 |---|---|---|
 | `bin` | `""` | Stable CLI override. Desktop-managed paths are rediscovered by modification time across complete local and Appx builds. |
-| `wsUrl` | `""` | Profile endpoint. Empty selects stdio. Global WebSocket environment overrides are ignored. |
-| `wsTaskProfile` | — | Ownership marker for the on-demand Windows server and dedicated Desktop viewer. No logon task is installed. |
-| `idleMs` | 300000 | Inactivity before retiring an owned Codex worker. Active turns defer retirement. |
+| `idleMs` | 1000 | Idle time in milliseconds before the stdio worker exits. Active turns defer retirement. |
 | `sandbox` | `"workspace-write"` | Default sandbox (`"workspace-write"` or `"read-only"`). |
 | `approvalPolicy` | `"on-request"` | `"on-request"`, `"untrusted"`, or `"never"`. |
 | `approvalsReviewer` | `"user"` | Routes escalated approvals back through `a2a-core`. |
@@ -64,5 +62,3 @@
 | `unsubscribeOnIdle` | `true` | Calls `thread/unsubscribe` after turns so B-side threads stay unlocked. |
 
 When confirmation is optional, missing fields follow the worker's current configuration. The model falls back to the worker's active model, then the catalog entry marked `isDefault`. Effort falls back to the selected model's `defaultReasoningEffort`, then the worker's active effort. Unknown fields are left to the worker. These defaults do not bypass `requireSessionConfig`.
-
-On Windows, reapply `--shared-ws --apply` with the owning profile to refresh its scheduled action and `shared-ws-launcher.ps1` while keeping the endpoint. Each launch checks stable `--worker-bin` and `A2A_CODEX_BIN` overrides before discovering Desktop, Appx and PATH binaries. Use `--no-shared-ws --apply` to remove the task and launcher.

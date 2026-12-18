@@ -5,10 +5,9 @@ import { parseArgs } from "node:util";
 import { loadConfig, REPO_ROOT } from "./config.mjs";
 import { WORKER_NAMES, loadWorkerDriver } from "./drivers/registry.mjs";
 import { installLeader } from "./install-leader.mjs";
-import { applySharedWs, planSharedWs } from "./codex-shared-ws.mjs";
 
 const hosts = ["codex", "antigravity", "claude", "dsh"];
-const usage = "npm run setup -- --a <" + hosts.join("|") + "> --b <" + WORKER_NAMES.join("|") + "> [--workspace PATH] [--worker-bin PATH] [--dsh-transport bridge|cli|auto] [--dsh-port-file PATH] [--dsh-token-file PATH] [--audit|--no-audit] [--shared-ws|--no-shared-ws] [--ws-port PORT] [--check] [--apply]";
+const usage = "npm run setup -- --a <" + hosts.join("|") + "> --b <" + WORKER_NAMES.join("|") + "> [--workspace PATH] [--worker-bin PATH] [--dsh-transport bridge|cli|auto] [--dsh-port-file PATH] [--dsh-token-file PATH] [--audit|--no-audit] [--check] [--apply]";
 
 async function main() {
   const { values } = parseArgs({ allowNegative: true, options: {
@@ -22,8 +21,6 @@ async function main() {
     "dsh-token-file": { type: "string" },
     "dsh-transport": { type: "string" },
     audit: { type: "boolean" },
-    "shared-ws": { type: "boolean" },
-    "ws-port": { type: "string" },
     check: { type: "boolean" },
     apply: { type: "boolean" },
     help: { type: "boolean" },
@@ -34,11 +31,6 @@ async function main() {
   }
   const { a, b } = values;
   if (!hosts.includes(a) || !WORKER_NAMES.includes(b)) throw new Error(usage);
-  const sharedWs = values["shared-ws"];
-  if ((sharedWs !== undefined || values["ws-port"] !== undefined) && b !== "codex") {
-    throw new Error("Shared WebSocket options require --b codex");
-  }
-  if (values["ws-port"] !== undefined && sharedWs !== true) throw new Error("--ws-port requires --shared-ws");
   const profile = values.profile ?? a + "-" + b;
   if (!/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(profile)) throw new Error("Invalid profile name");
   const workspace = fs.realpathSync(values.workspace);
@@ -80,14 +72,18 @@ async function main() {
   const args = { leader: a, workspace, adapterPath, configPath, dataDir: selected.dataDir, nodePath: process.execPath, leaderBin: values["leader-bin"] };
   const plan = await installLeader({ ...args, apply: false });
   let health;
-  // The shared endpoint can only be provisioned on Windows. Its preview never starts a worker.
-  const apply = values.apply && (sharedWs === undefined || process.platform === "win32");
-  const checkWorker = async (wsOptions = {}) => {
+  const apply = Boolean(values.apply);
+  if (b === "codex") {
+    delete selected.A2A_CODEX_WS_URL;
+    delete selected.codex?.wsUrl;
+    delete selected.codex?.wsTaskProfile;
+  }
+  if (values.check || apply) {
     const baseline = loadConfig();
     const config = {
       ...baseline,
       ...selected,
-      codex: { ...baseline.codex, ...selected.codex, auditEffectiveConfig, ...wsOptions },
+      codex: { ...baseline.codex, ...selected.codex, auditEffectiveConfig },
     };
     const driver = await loadWorkerDriver(b, config);
     try {
@@ -96,28 +92,6 @@ async function main() {
       health = { ok: true, authOk: result.authOk, version: result.version, transport: result.transport };
     } finally {
       await driver.shutdown?.();
-    }
-  };
-  if (sharedWs === undefined && (values.check || apply)) {
-    await checkWorker(selected.codex?.wsTaskProfile ? { wsUrl: "", wsTaskProfile: undefined } : {});
-  }
-  let sharedWsPlan;
-  if (sharedWs !== undefined) {
-    sharedWsPlan = planSharedWs({ enable: sharedWs, rawPort: values["ws-port"], codex: selected.codex });
-    if (apply) {
-      if (sharedWs) await checkWorker({ wsUrl: "", wsTaskProfile: undefined });
-      sharedWsPlan = await applySharedWs(sharedWsPlan, {
-        profile, codex: selected.codex,
-      });
-      selected.codex = { ...selected.codex };
-      delete selected.A2A_CODEX_WS_URL;
-      if (sharedWs) {
-        selected.codex.wsUrl = sharedWsPlan.wsUrl;
-        selected.codex.wsTaskProfile = profile;
-      } else {
-        delete selected.codex.wsUrl;
-        delete selected.codex.wsTaskProfile;
-      }
     }
   }
   let leader = plan;
@@ -140,7 +114,6 @@ async function main() {
     configPath,
     leader,
     health,
-    sharedWs: sharedWsPlan,
     applyRequested: Boolean(values.apply),
   }, null, 2));
 }

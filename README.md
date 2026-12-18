@@ -26,21 +26,13 @@ npm run setup -- --a antigravity --b codex --workspace D:\Code\my-project --no-a
 
 安装后，在 A 端重新加载 MCP 并调用 `a2a_card`。返回的 `default_driver` 是该配置选择的 B 端，实际能力以 `drivers.<name>.capabilities` 为准：`codex` 与 `dsh`（CLI）支持回合内 `turnSteer`，`codex`、`antigravity`（ACP）、`dsh`（CLI 与完整支持双向 RPC 的 Desktop 桥）均支持回合内阻塞提问、审批转发与同回合恢复；`claude` 兼容模式将反问放到回合结束后同会话续答。不支持扩展推理强度的后端在 `a2a_session(configure)` 中使用 `"none"`。原先的手工安装可以照常使用，未指定 `workerDrivers` 时默认使用 `codex`。
 
-### 在 Windows 上与 Codex Desktop 共享连接
+### 在 Codex Desktop 中查看和接管任务
 
-```powershell
-npm run setup -- --a antigravity --b codex --workspace D:\Code\my-project --shared-ws
-npm run setup -- --a antigravity --b codex --workspace D:\Code\my-project --shared-ws --apply
-npm run setup -- --a antigravity --b codex --workspace D:\Code\my-project --no-shared-ws --apply
-```
+Codex 工作进程只使用 stdio。健康检查或任务请求到达时，A2A 按需启动独立的 app-server，默认与普通 Desktop 共用 `~/.codex`。直接在主窗口打开对应工作目录的会话即可观察进度。运行中会话由工作进程持有写入权，避免同时发送消息。任务结束后默认取消订阅，最后一个调用结束并空闲 1 秒后退出工作进程。等待审批、回答和执行中的任务会延后退出。
 
-Windows 下，任意 A 端选用 Codex 作为 B 端时，可通过 `--shared-ws` 启用原生实时窗口。安装器仅保存 profile 回环地址，首次自动选空闲端口，也可用 `--ws-port PORT` 指定。应用配置时会检查旧任务归属，遇到正在运行的旧任务或端口冲突会停止迁移。只清理本 profile 的旧登录任务和匹配的用户级 WebSocket 变量。用 `--no-shared-ws --apply` 恢复 stdio。配置变更需重启对应 A2A daemon。
+Windows 每次启动会按文件修改时间比较本机缓存和已安装 Appx 中的完整版本，检查主程序及三个配套程序，再复制到单独目录运行。检测到更新时，空闲进程会提前退出。显式指定的独立 CLI 路径由用户维护。手动设置独立 `codexHome` 会使主窗口无法直接看到该目录下的会话。
 
-首次健康检查或派发会按需启动后台，建立任务会话前自动打开专用 Desktop。只有这个窗口的启动环境包含 `CODEX_APP_SERVER_WS_URL`。日常 Desktop 不受影响。专用窗口使用独立的 Electron 数据目录，仍共享本 profile 的 CODEX_HOME。请勿在专用窗口保留未提交草稿。
-
-启动时按修改时间选择本机完整的 Desktop 运行时，将四个组件复制到独立目录。默认空闲 5 分钟后释放，可用 `codex.idleMs` 调整。发现运行目录变更或新更新日志时提前释放，活跃回合、等待审批和正在处理的调用会延后释放。先请求关闭专用窗口，6 秒后仍驻留时再次核对活动，再只结束本次创建的专用进程。后台退出后清理运行副本。此机制不替代 Microsoft Store 安装更新。手动指定的独立 CLI 路径由用户维护。
-
-也可手动配置 `codex.wsUrl` 连接外部服务，已有外部服务的进程生命周期由其所有者管理。环境变量 `A2A_CODEX_WS_URL` 不再覆盖配置。
+升级旧安装时先停用旧版登录任务，清理此前设置的用户级 `CODEX_APP_SERVER_WS_URL`，再重启 A2A daemon。旧共享端口配置不再生效。
 
 `a2a_session(inspect)` 的 `workspace_sessions` 按最近更新时间列出当前工作目录中该驱动的会话，附带 `active_task_state` 及最近任务的 `last_task_state`、`last_task_instruction`、`last_task_summary` 摘要，便于结合语义判断是否复用已有 `session_key`。
 

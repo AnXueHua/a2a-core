@@ -11,7 +11,7 @@ a2a-core Daemon (src/daemon.mjs + src/core/engine.mjs + node:sqlite)
    │  session_key affinity, ask_id broker (INPUT_REQUIRED <-> reply)
    ▼
 WorkerDriver Registry (src/drivers/registry.mjs + driver.mjs)
-   ├─ codex-app-server  (Codex CLI app-server over --stdio or shared ws://)
+   ├─ codex-app-server  (Codex CLI app-server over --stdio)
    ├─ antigravity       (agy acp --stdio --sandbox + loopback HTTP a2a_coordinator)
    ├─ dsh               (DSH CLI Cordis stdio worker or Desktop /integrations/dsh-a2a HTTP bridge)
    └─ claude            (Claude headless stream-json compatibility driver)

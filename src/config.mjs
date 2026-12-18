@@ -57,9 +57,11 @@ export function loadConfig(overrides = {}) {
     fileCfg.auditEffectiveConfig ??
     fileCfg.codex?.auditEffectiveConfig ??
     true;
-  const codexWsUrl = String(overrides.codexWsUrl ??
-    fileCfg.A2A_CODEX_WS_URL ?? fileCfg.codex?.wsUrl ?? "").trim();
 
+  // Ignore obsolete routing fields even when loading an unmigrated profile.
+  const codex = { ...fileCfg.codex };
+  delete codex.wsUrl;
+  delete codex.wsTaskProfile;
   return {
     workerDrivers,
     defaultDriver,
@@ -77,13 +79,11 @@ export function loadConfig(overrides = {}) {
     requireSessionConfig: overrides.requireSessionConfig ?? fileCfg.requireSessionConfig ?? true,
     auditEffectiveConfig,
     codex: {
-      ...(fileCfg.codex || {}),
+      ...codex,
       ...(overrides.codex?.allowedModels !== undefined ? { allowedModels: overrides.codex.allowedModels } : {}),
       ...(overrides.codex?.allowedEfforts !== undefined ? { allowedEfforts: overrides.codex.allowedEfforts } : {}),
       auditEffectiveConfig,
       bin: overrides.codexBin || process.env.A2A_CODEX_BIN || fileCfg.codex?.bin || "",
-      wsUrl: codexWsUrl,
-      wsTaskProfile: codexWsUrl === fileCfg.codex?.wsUrl ? fileCfg.codex?.wsTaskProfile : undefined,
       home: codexHome,
       sandbox: overrides.codexSandbox || fileCfg.codex?.sandbox || "workspace-write",
       approvalPolicy: overrides.codexApprovalPolicy || fileCfg.codex?.approvalPolicy || "on-request",

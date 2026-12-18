@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { createServer } from "node:http";
 import os from "node:os";
@@ -12,13 +11,11 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { startDaemon } from "../src/daemon.mjs";
 import { loadConfig } from "../src/config.mjs";
 import { installLeader } from "../src/install-leader.mjs";
-import { waitForSharedWs } from "../src/codex-shared-ws.mjs";
 import { loadWorkerDriver, WORKER_NAMES } from "../src/drivers/registry.mjs";
 import { createA2AEngine } from "../src/core/engine.mjs";
 import { validateDriverPolicy, validateWorkspaceCwd } from "../src/core/policy.mjs";
 import { auditEffectiveThreadSettings, createCodexAppServerDriver, resolveCodexBinary } from "../src/drivers/codex-app-server.mjs";
 import "./antigravity-update.test.mjs";
-import "./launcher.test.mjs";
 import { captureWorkspaceStatus, diffWorkspaceSnapshots } from "../src/core/workspace.mjs";
 import { openLedger } from "../src/core/ledger.mjs";
 import { assertWorkerDriver } from "../src/drivers/driver.mjs";
@@ -38,77 +35,50 @@ function makeTempSetup() {
     tokenFile: path.join(dir, "data", "token.txt"),
     answererTimeoutMs: 5000,
     auditEffectiveConfig: true,
-    codexWsUrl: "",
   });
   const ledger = openLedger(cfg.dbPath);
   const engine = createA2AEngine({ config: cfg, ledger });
   return { dir, repoA, repoB, cfg, ledger, engine, cleanup: () => { ledger.close(); fs.rmSync(dir, { recursive: true, force: true }); } };
 }
 
-// Minimal text/close WebSocket fixture. The driver uses Node's real client and upgrade handshake.
-function mockWebSocketServer(onRpc) {
-  const peers = new Set();
-  const http = createServer((req, res) => res.writeHead(req.url === "/readyz" ? 200 : 404).end());
-  http.on("upgrade", (req, socket, head) => {
-    const accept = createHash("sha1")
-      .update(req.headers["sec-websocket-key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
-    socket.write("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n" +
-      `Sec-WebSocket-Accept: ${accept}\r\n\r\n`);
-    const peer = {
-      socket,
-      send(message) {
-        const body = Buffer.from(JSON.stringify(message));
-        const header = body.length < 126 ? Buffer.from([0x81, body.length]) : Buffer.from([0x81, 126, body.length >> 8, body.length & 255]);
-        socket.write(Buffer.concat([header, body]));
-      },
-    };
-    peers.add(peer);
-    socket.on("error", () => {});
-    socket.on("close", () => peers.delete(peer));
-    let buffer = Buffer.alloc(0);
-    function readFrames(chunk) {
-      buffer = Buffer.concat([buffer, chunk]);
-      while (buffer.length >= 2) {
-        const opcode = buffer[0] & 15;
-        let length = buffer[1] & 127;
-        const offset = length === 126 ? 4 : 2;
-        assert.ok(length < 127, "fixture only handles frames up to 65535 bytes");
-        if (buffer.length < offset) return;
-        if (offset === 4) length = buffer.readUInt16BE(2);
-        assert.ok(buffer[1] & 128, "client frames must be masked");
-        if (buffer.length < offset + 4 + length) return;
-        const key = buffer.subarray(offset, offset + 4);
-        const body = buffer.subarray(offset + 4, offset + 4 + length);
-        buffer = buffer.subarray(offset + 4 + length);
-        for (let i = 0; i < body.length; i += 1) body[i] ^= key[i % 4];
-        if (opcode === 8) {
-          socket.end(Buffer.concat([Buffer.from([0x88, body.length]), body]));
-          return;
-        }
-        assert.equal(opcode, 1);
-        onRpc(peer, JSON.parse(body));
-      }
-    }
-    socket.on("data", readFrames);
-    if (head.length) readFrames(head);
-  });
+/** Run the mock over real stdin/stdout. IPC lets tests drive notifications and closures. */
+function mockCodexStdio(onRpc) {
+  const peers = [];
   return {
-    http,
     peers,
-    broadcast(message) { for (const peer of peers) peer.send(message); },
-    async listen(port = 0) {
-      await new Promise((resolve, reject) => {
-        http.once("error", reject);
-        http.listen(port, "127.0.0.1", resolve);
+    spawnProcess(binary, args, options) {
+      assert.equal(binary, process.execPath);
+      assert.deepEqual(args.slice(0, 2), ["app-server", "--stdio"]);
+      const child = spawn(binary, ["--input-type=module", "-e", CODEX_FIXTURE], {
+        ...options, stdio: [...options.stdio, "ipc"],
       });
-      return http.address().port;
+      const peer = {
+        args,
+        child,
+        closed: new Promise((resolve) => child.once("close", resolve)),
+        send(message) { child.send(message); },
+      };
+      peers.push(peer);
+      child.on("message", (message) => onRpc(peer, message));
+      return child;
+    },
+    broadcast(message) {
+      for (const peer of peers) {
+        if (peer.child.connected) peer.send(message);
+      }
     },
     async close() {
-      for (const peer of peers) peer.socket.destroy();
-      await new Promise((resolve) => http.close(resolve));
+      for (const peer of peers) peer.child.kill();
+      await Promise.all(peers.map((peer) => peer.closed));
     },
   };
 }
+
+const CODEX_FIXTURE = [
+  'import { createInterface } from "node:readline";',
+  'createInterface({ input: process.stdin }).on("line", line => process.send(JSON.parse(line)));',
+  'process.on("message", message => process.stdout.write(JSON.stringify(message) + "\\n"));',
+].join("\n");
 
 test("1. Pluggable non-Codex driver works with zero Codex coupling", async () => {
   const { engine, repoA, cleanup } = makeTempSetup();
@@ -898,7 +868,7 @@ test("Codex discovers later model pages and forwards the default model and effor
   const { cfg, engine, repoA, cleanup } = makeTempSetup();
   const cursors = [];
   const requests = {};
-  const server = mockWebSocketServer((peer, { id, method, params }) => {
+  const server = mockCodexStdio((peer, { id, method, params }) => {
     if (id === undefined) return;
     requests[method] = params;
     let result = {};
@@ -915,8 +885,8 @@ test("Codex discovers later model pages and forwards the default model and effor
   });
   cfg.requireSessionConfig = false;
   cfg.auditEffectiveConfig = cfg.codex.auditEffectiveConfig = false;
-  cfg.codex.wsUrl = "ws://127.0.0.1:" + await server.listen();
-  const driver = createCodexAppServerDriver({ config: cfg });
+  cfg.codex.bin = process.execPath;
+  const driver = createCodexAppServerDriver({ config: cfg, spawnProcess: server.spawnProcess });
   engine.registerDriver(driver);
   t.after(async () => {
     await engine.shutdown();
@@ -1057,35 +1027,13 @@ test("setup accepts DSH transport and worker paths in plan mode", (t) => {
   assert.deepEqual(fs.readdirSync(context.workspace), []);
 });
 
-test("shared WebSocket setup previews both directions without starting a worker or writing files", (t) => {
+test("setup rejects removed WebSocket options without writing launch configuration", (t) => {
   const context = fixture(t);
-  const base = ["--a", "antigravity", "--b", "codex", "--check", "--worker-bin", process.execPath];
-  const preview = (...args) => {
-    const result = runSetup(context, [...base, ...args]);
-    assert.equal(result.status, 0, result.stderr);
-    const plan = JSON.parse(result.stdout);
-    assert.equal(plan.applyRequested, false);
-    assert.equal(plan.leader.applied, false);
-    assert.equal(plan.health, undefined);
-    assert.equal(plan.sharedWs.applied, false);
-    return plan.sharedWs;
-  };
-  const enable = preview("--shared-ws", "--ws-port", "23456");
-  assert.equal(enable.wsUrl, "ws://127.0.0.1:23456");
-  assert.deepEqual(enable.environment, {
-    scope: "viewer-process", name: "CODEX_APP_SERVER_WS_URL",
-  });
-  assert.equal(enable.startup, "on-demand");
-  assert.equal(enable.scheduledTask, undefined);
-  assert.equal(preview("--shared-ws").wsUrl, "ws://127.0.0.1:<free-port>");
-  const disable = preview("--no-shared-ws");
-  assert.equal(disable.wsUrl, null);
-  assert.equal(disable.environment.value, undefined);
-  assert.equal(disable.scheduledTask, undefined);
-  for (const args of [["--shared-ws", "--ws-port", "65536"], ["--no-shared-ws", "--ws-port", "23456"]]) {
+  const base = ["--a", "antigravity", "--b", "codex"];
+  for (const args of [["--shared-ws"], ["--no-shared-ws"], ["--ws-port", "23456"]]) {
     const result = runSetup(context, [...base, ...args]);
     assert.equal(result.status, 1);
-    assert.match(result.stderr, /--ws-port/);
+    assert.match(result.stderr, /--(?:no-)?shared-ws|--ws-port/i);
   }
   assert.deepEqual(fs.readdirSync(context.userHome), []);
   assert.deepEqual(fs.readdirSync(context.workspace), []);
@@ -1149,7 +1097,7 @@ test("session inspection reports worktree task blockers and compact latest-task 
   }
 });
 
-test("shared Codex WebSocket isolates threads, resolves asks, and reconnects after server loss", { timeout: 15_000 }, async (t) => {
+test("Codex stdio isolates threads, resolves asks, and reconnects after server loss", { timeout: 15_000 }, async (t) => {
   const { cfg, engine, ledger, repoA, repoB, dir, cleanup } = makeTempSetup();
   let threadCount = 0;
   let initialized = 0;
@@ -1169,8 +1117,8 @@ test("shared Codex WebSocket isolates threads, resolves asks, and reconnects aft
     if (method === "initialize") initialized++;
     if (method === "account/read") response = { account: { type: "apiKey" } };
     if (method === "thread/start" || method === "thread/resume") {
-      assert.equal(params.config["features.hooks"], false);
-      assert.equal(params.config["mcp_servers.a2a-core"].enabled, false);
+      assert.ok(peer.args.includes("--disable") && peer.args.includes("hooks"));
+      assert.ok(peer.args.some((arg) => arg.startsWith("mcp_servers.a2a-core={enabled=false,")));
       response = {
         thread: { id: params.threadId || "mock-thread-" + ++threadCount },
         cwd: params.cwd, sandbox: { type: "workspaceWrite", networkAccess: false },
@@ -1186,14 +1134,13 @@ test("shared Codex WebSocket isolates threads, resolves asks, and reconnects aft
     }
     peer.send({ id, result: response });
   };
-  let server = mockWebSocketServer(onRpc);
-  const port = await server.listen();
+  const server = mockCodexStdio(onRpc);
   const config = {
     ...cfg, auditEffectiveConfig: true,
-    codex: { ...cfg.codex, auditEffectiveConfig: true, home: dir, wsUrl: `ws://127.0.0.1:${port}`, wsTaskProfile: undefined },
+    codex: { ...cfg.codex, auditEffectiveConfig: true, home: dir, bin: process.execPath, idleMs: 5_000 },
   };
-  const driver = createCodexAppServerDriver({ config });
-  const second = createCodexAppServerDriver({ config });
+  const driver = createCodexAppServerDriver({ config, spawnProcess: server.spawnProcess });
+  const second = createCodexAppServerDriver({ config, spawnProcess: server.spawnProcess });
   t.after(async () => {
     await engine.shutdown();
     await second.shutdown();
@@ -1202,10 +1149,9 @@ test("shared Codex WebSocket isolates threads, resolves asks, and reconnects aft
   });
   engine.registerDriver(driver);
   const card = await engine.card();
-  assert.equal(card.drivers.codex.transport, "ws");
-  assert.ok(!Object.values(card.drivers.codex).includes(config.codex.wsUrl));
+  assert.equal(card.drivers.codex.transport, "stdio");
   const task = await engine.taskSend({
-    cwd: repoA, session_key: "reuse", instruction: "test primary client", idempotency_key: "ws-task-primary",
+    cwd: repoA, session_key: "reuse", instruction: "test primary client", idempotency_key: "stdio-task-primary",
     model: "gpt-6.2-sol", effort: "low",
   });
   const { nativeSessionId: otherThread } = await second.ensureSession({ cwd: repoB });
@@ -1219,7 +1165,8 @@ test("shared Codex WebSocket isolates threads, resolves asks, and reconnects aft
   notify("item/agentMessage/delta", { threadId, delta: "primary" });
   notify("item/agentMessage/delta", { threadId: otherThread, delta: "secondary" });
   notify("turn/completed", { threadId: "desktop-untracked", turn: { status: "completed" } });
-  server.broadcast({
+  const primary = turns.get(threadId).peer;
+  primary.send({
     id: 42, method: "item/tool/call", params: {
       threadId, tool: "ask_coordinator", arguments: { question: "Continue?" },
     },
@@ -1242,17 +1189,15 @@ test("shared Codex WebSocket isolates threads, resolves asks, and reconnects aft
   await second.health();
   await second.shutdown();
   assert.equal((await driver.health()).ok, true);
-  assert.equal((await fetch(`http://127.0.0.1:${port}/readyz`)).status, 200);
   assert.equal(initialized, 2);
 
-  await server.close();
+  primary.child.kill();
+  await primary.closed;
   const failed = await engine.taskWait({ task_id: task.task_id, wait_ms: 3000 });
   assert.equal(failed.state, "FAILED");
   assert.match(ledger.getTask(task.task_id).error_reason, /codex_app_server_exited/);
-  server = mockWebSocketServer(onRpc);
-  await server.listen(port);
   const next = await engine.taskSend({
-    cwd: repoA, session_key: "reuse", instruction: "continue on recovered socket", idempotency_key: "ws-reconnect",
+    cwd: repoA, session_key: "reuse", instruction: "continue on recovered stdio", idempotency_key: "stdio-reconnect",
   });
   assert.equal(initialized, 3);
   assert.equal(ledger.getTask(next.task_id).native_session_id, threadId);
@@ -1262,98 +1207,28 @@ test("shared Codex WebSocket isolates threads, resolves asks, and reconnects aft
   assert.equal((await engine.taskWait({ task_id: next.task_id, wait_ms: 3000 })).state, "COMPLETED");
 });
 
-test("shared WebSocket readiness still polls after the first 15 seconds", async (t) => {
-  let now = 0;
-  t.mock.method(Date, "now", () => now);
-  const fetchProbe = t.mock.method(globalThis, "fetch", async () => {
-    now += 20_000;
-    return new Response(null, { status: now === 20_000 ? 503 : 200 });
+test("Codex stdio starts lazily, closes on idle, and restarts for a later call", { timeout: 15_000 }, async (t) => {
+  const { cfg, cleanup } = makeTempSetup();
+  const server = mockCodexStdio((peer, { id, method }) => {
+    if (id !== undefined) peer.send({
+      id, result: method === "account/read" ? { account: { type: "apiKey" } } : {},
+    });
   });
-  await waitForSharedWs("ws://127.0.0.1:23456");
-  assert.equal(fetchProbe.mock.callCount(), 2);
-  assert.equal(fetchProbe.mock.calls[1].arguments[0].pathname, "/readyz");
-});
-
-test("an absent loopback listener starts an owned app-server, waits for readiness, and releases it on idle and shutdown", { timeout: 25_000 }, async (t) => {
-  const { root, workspace } = fixture(t, false);
-  let stopUrl;
+  const config = { ...cfg, codex: { ...cfg.codex, bin: process.execPath, idleMs: 250 } };
+  const driver = createCodexAppServerDriver({ config, spawnProcess: server.spawnProcess });
   t.after(async () => {
-    if (stopUrl) {
-      const response = await fetch(stopUrl, { signal: AbortSignal.timeout(1000) }).catch(() => null);
-      await response?.text();
-    }
-    await fs.promises.rm(root, { recursive: true, force: true, maxRetries: 6, retryDelay: 100 });
+    await driver.shutdown();
+    await server.close();
+    cleanup();
   });
-  const probe = mockWebSocketServer(() => {});
-  const port = await probe.listen();
-  await probe.close();
-  const wsUrl = `ws://127.0.0.1:${port}`;
-  const stopPath = "/stop-" + crypto.randomUUID();
-  const baseUrl = `http://127.0.0.1:${port}`;
-  stopUrl = baseUrl + stopPath;
-
-  // Node runs the fake app-server from the fixture, without starting a real Codex process.
-  fs.writeFileSync(path.join(workspace, "app-server"), `
-    import assert from "node:assert/strict";
-    import { createHash } from "node:crypto";
-    import { createServer } from "node:http";
-    ${mockWebSocketServer.toString()}
-    assert.deepEqual(process.argv.slice(2), ["--listen", ${JSON.stringify(wsUrl)}, "--disable", "hooks"]);
-    const mock = mockWebSocketServer((peer, { id, method }) => {
-      if (id !== undefined) peer.send({ id, result: method === "account/read" ? { account: { type: "apiKey" } } : {} });
-    });
-    mock.http.removeAllListeners("request");
-    let probes = 0;
-    mock.http.on("request", (req, res) => {
-      if (req.url === "/readyz") return res.writeHead(++probes === 1 ? 503 : 200).end();
-      if (req.url === ${JSON.stringify(stopPath)}) {
-        res.end("stopping", () => process.exit(0));
-        return;
-      }
-      res.end(String(probes));
-    });
-    await mock.listen(${port});
-    setTimeout(() => process.exit(1), 22000).unref();
-  `);
-  const moduleUrl = new URL("../src/drivers/codex-app-server.mjs", import.meta.url).href;
-  const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
-    import assert from "node:assert/strict";
-    import { setTimeout as delay } from "node:timers/promises";
-    import { createCodexAppServerDriver } from ${JSON.stringify(moduleUrl)};
-    const driver = createCodexAppServerDriver({ config: { codex: {
-      bin: process.execPath, home: process.cwd(), wsUrl: ${JSON.stringify(wsUrl)}, wsTaskProfile: "test-profile", idleMs: 300
-    } } });
-    try {
-      const health = await driver.health();
-      assert.equal(health.ok, true, health.detail);
-      assert.equal(health.transport, "ws");
-      const countUrl = ${JSON.stringify(baseUrl + "/probe-count")};
-      const response = await fetch(countUrl);
-      assert.ok(Number(await response.text()) >= 2, "the driver waited for a successful readiness check");
-      const deadline = Date.now() + 5000;
-      for (;;) {
-        try {
-          const response = await fetch(countUrl, { signal: AbortSignal.timeout(1000) });
-          await response.text();
-        } catch (err) {
-          if (err.cause?.code === "ECONNREFUSED") break;
-          // A pooled connection can reset while the child exits. Require a fresh refusal.
-          if (!["ECONNRESET", "UND_ERR_SOCKET"].includes(err.cause?.code)) throw err;
-        }
-        assert.ok(Date.now() < deadline, "idle driver released the listener");
-        await delay(50);
-      }
-      const restarted = await driver.health();
-      assert.equal(restarted.ok, true, restarted.detail);
-    } finally {
-      await driver.shutdown();
-    }
-  `], { cwd: workspace, encoding: "utf8", timeout: 19_000, windowsHide: true });
-  assert.equal(child.error, undefined);
-  assert.equal(child.status, 0, child.stderr);
-  const rebound = mockWebSocketServer(() => {});
-  assert.equal(await rebound.listen(port), port);
-  await rebound.close();
+  assert.equal(server.peers.length, 0);
+  assert.equal((await driver.health()).ok, true);
+  assert.equal(server.peers.length, 1);
+  await server.peers[0].closed;
+  assert.equal((await driver.health()).ok, true);
+  assert.equal(server.peers.length, 2);
+  await driver.shutdown();
+  await server.peers[1].closed;
 });
 
 test("built-in workers load independently and selection validates the configured default", async () => {

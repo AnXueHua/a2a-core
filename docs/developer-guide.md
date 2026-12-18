@@ -15,7 +15,6 @@ a2a-core/
 │   ├── adapter-mcp.mjs           # Zero-dep stdio MCP server (auto-starts daemon)
 │   ├── install.mjs               # Profile setup CLI (`npm run setup`)
 │   ├── install-leader.mjs        # Idempotent MCP & rule installer (codex/antigravity/claude/dsh)
-│   ├── codex-shared-ws.mjs       # Windows Codex Desktop shared WebSocket provisioner
 │   ├── core/
 │   │   ├── constants.mjs         # Task states, ask kinds, limits, A2AError
 │   │   ├── ledger.mjs            # node:sqlite schema & transactional queries
@@ -28,7 +27,7 @@ a2a-core/
 │   └── drivers/
 │       ├── driver.mjs            # WorkerDriver interface validator
 │       ├── registry.mjs          # Driver registry (codex, antigravity, dsh, claude)
-│       ├── codex-app-server.mjs  # Codex CLI app-server (--stdio / ws://) driver
+│       ├── codex-app-server.mjs  # Codex CLI app-server (--stdio) driver
 │       ├── antigravity.mjs       # Antigravity ACP driver (agy acp --stdio --sandbox)
 │       ├── dsh.mjs               # DSH transport selector + Desktop HTTP bridge driver
 │       ├── dsh-cli.mjs           # DSH CLI Cordis stdio driver

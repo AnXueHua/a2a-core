@@ -11,7 +11,7 @@ Runs `node --test test/core.test.mjs` (**53 tests**) with zero external API/quot
 5. Cancel racing late reply (`ask_stale`), `a2a_task_steer` (`expected_turn_id` mismatch), and explicit per-turn model/effort reset.
 6. Daemon boot reconcile (`daemon_restarted` vs preserved turn-end `INPUT_REQUIRED`).
 7. MCP stdio adapter `initialize` and `tools/list` (9 tools, worker-agnostic `effort` schema).
-8. Audit mode (`--audit` vs `--no-audit` / `A2A_AUDIT_EFFECTIVE_CONFIG=false`), Antigravity ACP driver (both direct and `call_mcp_tool` coordinator identities, permissions, session resume, cancel), DSH Desktop bridge (legacy manifest + bundled v0.2.0 bridge), DSH CLI stdio + bundled Cordis worker (`src/dsh/a2a-dsh-worker.mjs`), leader installers (`codex`, `antigravity`, `dsh`, `claude`), and Windows shared Codex WebSocket sync.
+8. Audit mode (`--audit` vs `--no-audit` / `A2A_AUDIT_EFFECTIVE_CONFIG=false`), Antigravity ACP driver (both direct and `call_mcp_tool` coordinator identities, permissions, session resume, cancel), DSH Desktop bridge (legacy manifest + bundled v0.2.0 bridge), DSH CLI stdio + bundled Cordis worker (`src/dsh/a2a-dsh-worker.mjs`), leader installers (`codex`, `antigravity`, `dsh`, `claude`), and Codex stdio startup, idle exit and restart.
 
 ```bash
 npm test

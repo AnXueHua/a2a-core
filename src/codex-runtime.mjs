@@ -1,10 +1,5 @@
 import fs from "node:fs";
 import path from "node:path";
-import { spawn } from "node:child_process";
-import { once } from "node:events";
-import { createServer } from "node:net";
-import { waitForSharedWs } from "./codex-shared-ws.mjs";
-import { isolatedWorkerEnv } from "./drivers/worker-env.mjs";
 
 export const components = ["codex.exe", "codex-code-mode-host.exe", "codex-command-runner.exe", "codex-windows-sandbox-setup.exe"];
 export function completeRuntime(exe) {
@@ -36,38 +31,6 @@ export function stageRuntime(exe, root) {
     return {exe:path.join(dir, "codex.exe"), dispose};
   } catch (err) {
     dispose();
-    throw err;
-  }
-}
-
-/** Never adopt an unknown listener for a managed profile. The child handle is
- * the only authority used for termination, including failed startup. */
-export async function startOwnedServer(url, runtime, home, signal, logger) {
-  const guard = createServer();
-  let child;
-  try {
-    if (url.protocol !== "ws:" || url.hostname !== "127.0.0.1" || !url.port ||
-        url.username || url.password || url.pathname !== "/" || url.search || url.hash)
-      throw new Error("Managed Codex requires ws://127.0.0.1:PORT");
-    guard.listen(Number(url.port), url.hostname);
-    await once(guard, "listening");
-    await new Promise(resolve => guard.close(resolve));
-    signal.throwIfAborted();
-    child = spawn(runtime.exe, ["app-server","--listen",url.origin,"--disable","hooks"], {
-      windowsHide:true, stdio:"ignore", env:isolatedWorkerEnv("codex", {CODEX_HOME:home}),
-    });
-    const ended = new AbortController();
-    const done = new Promise(resolve => child.once("close", () => {
-      ended.abort(new Error("Codex server exited during startup"));
-      try { runtime.dispose(); } catch (err) { logger.warn?.(err.message); }
-      resolve();
-    }));
-    await once(child, "spawn");
-    await waitForSharedWs(url, AbortSignal.any([signal, ended.signal]));
-    return {child, done, stop() { if (child.exitCode === null && !child.killed) child.kill(); return done; }};
-  } catch (err) {
-    if (child) child.kill();
-    else runtime.dispose();
     throw err;
   }
 }

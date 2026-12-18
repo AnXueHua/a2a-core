@@ -8,7 +8,7 @@ import { A2AError } from "../core/constants.mjs";
 import { resolveWorkerDefaults } from "../core/policy.mjs";
 import { normalizePathKey } from "../config.mjs";
 import { ASK_COORDINATOR_TOOL, coordinatorAskEvent, createCoordinatorMcp } from "./coordinator-mcp.mjs";
-import { completeRuntime, stageRuntime, startOwnedServer, watchUpdates } from "../codex-runtime.mjs";
+import { completeRuntime, stageRuntime, watchUpdates } from "../codex-runtime.mjs";
 import { lifecycle } from "../codex-lifecycle.mjs";
 import { isolatedWorkerEnv } from "./worker-env.mjs";
 
@@ -154,15 +154,13 @@ export function auditEffectiveThreadSettings(codexCfg, requestedCwd, res, sandbo
   };
 }
 
-export function createCodexAppServerDriver({ config, logger = console }) {
+export function createCodexAppServerDriver({ config, logger = console, spawnProcess = spawn }) {
   const codexCfg = config.codex;
-  const transport = codexCfg.wsUrl ? "ws" : "stdio";
+  const transport = "stdio";
   let proc = null;
-  let socket = null;
   let connGen = 0;
   let nextRpcId = 1;
   let connectPromise = null;
-  let connectAbort;
   const pendingRpc = new Map(); // id -> { resolve, reject, timer }
   const activeByThread = new Map(); // threadId -> { taskId, turnId, emit, deltaBuffer, lastAgentMessage, diff, tokenUsage }
   const threadWarnings = new Map(); // threadId -> string[]
@@ -199,7 +197,6 @@ export function createCodexAppServerDriver({ config, logger = console }) {
   });
   const coordinatorRoutes = coordinator.routes;
 
-  // The shared server also serves Desktop. Apply worker-specific settings to its threads only.
   function workerOverrides() {
     const overrides = {};
     if (codexCfg.enableDefaultRequestUserInput) overrides["features.default_mode_request_user_input"] = true;
@@ -233,13 +230,6 @@ export function createCodexAppServerDriver({ config, logger = console }) {
   }
 
   function writeLine(obj) {
-    if (transport === "ws") {
-      if (socket?.readyState !== WebSocket.OPEN) {
-        throw new A2AError("driver_disconnected", "codex app-server WebSocket is not open");
-      }
-      socket.send(JSON.stringify(obj));
-      return;
-    }
     if (!proc || proc.killed || !proc.stdin.writable) {
       throw new A2AError("driver_disconnected", "codex app-server stdin is not writable");
     }
@@ -285,7 +275,7 @@ export function createCodexAppServerDriver({ config, logger = console }) {
       }
       return;
     }
-    if (method === "warning" && threadId && (active || transport === "stdio")) {
+    if (method === "warning" && threadId) {
       const list = threadWarnings.get(threadId) || [];
       list.push(String(params.message || ""));
       threadWarnings.set(threadId, list);
@@ -348,7 +338,7 @@ export function createCodexAppServerDriver({ config, logger = console }) {
       const lastMessage = active.finalAgentMessage || itemMsg || active.lastAgentMessage || active.deltaBuffer || "";
       activeByThread.delete(threadId);
       life.touch();
-      if (transport === "ws") threadWarnings.delete(threadId);
+      threadWarnings.delete(threadId);
       void active.emit({
         type: "turn.completed",
         status: turn.status || "failed",
@@ -365,7 +355,7 @@ export function createCodexAppServerDriver({ config, logger = console }) {
     const threadId = params?.threadId || "";
     const active = threadId ? activeByThread.get(threadId) : null;
     if (!active || (params?.turnId && active.turnId && params.turnId !== active.turnId)) {
-      if (transport === "stdio") sendServerError(id, -32001, `no active task for thread ${threadId}`);
+      sendServerError(id, -32001, `no active task for thread ${threadId}`);
       return;
     }
 
@@ -524,106 +514,34 @@ export function createCodexAppServerDriver({ config, logger = console }) {
     }
   }
 
-  // Every callback checks socket identity because a failed handshake can close after a retry starts.
-  async function openSocket(url, signal) {
-    signal.throwIfAborted();
-    const client = new WebSocket(url);
-    socket = client;
-    client.addEventListener("message", ({ data }) => {
-      if (socket === client && typeof data === "string") handleMessage(data);
-    });
-    client.addEventListener("close", ({ code }) => {
-      if (socket !== client) return;
-      socket = null;
-      onDisconnect(code, null);
-    });
-    const deadline = AbortSignal.any([signal, AbortSignal.timeout(2_000)]);
-    try {
-      await new Promise((resolve, reject) => {
-        const fail = () => reject(new A2AError("driver_disconnected", "Could not open Codex app-server WebSocket"));
-        deadline.addEventListener("abort", fail, { once: true });
-        client.addEventListener("open", () => {
-          deadline.removeEventListener("abort", fail);
-          resolve();
-        }, { once: true });
-        client.addEventListener("error", fail, { once: true });
-        client.addEventListener("close", fail, { once: true });
-      });
-    } catch (err) {
-      if (socket === client) socket = null;
-      client.close();
-      throw err;
-    }
-  }
-
-  const managed = Boolean(codexCfg.wsTaskProfile && transport === "ws");
   const runtimeRoot = path.join(config.dataDir || os.tmpdir(), "codex-runtime");
-  let owned, source, unwatch;
+  let source, unwatch;
   const latest = () => resolveCodexBinary(codexCfg.bin);
 
-  // Other Desktop clients can start work independently of the engine.
-  async function remoteIdle() {
-    if (!owned || owned.child.exitCode !== null) return true;
-    let cursor;
-    const seen = new Set();
-    do {
-      if (seen.has(cursor)) return false;
-      seen.add(cursor);
-      const page = await rpcCall("thread/loaded/list", { cursor, limit: 100 }, 5000);
-      if (!Array.isArray(page.data)) return false;
-      for (const threadId of page.data) {
-        const {thread} = await rpcCall("thread/read", { threadId, includeTurns: false }, 5000);
-        if (!["idle", "notLoaded", "systemError"].includes(thread?.status?.type)) return false;
-      }
-      cursor = page.nextCursor;
-    } while (cursor);
-    return true;
-  }
-
   const life = lifecycle({
-    idleMs: Number.isSafeInteger(codexCfg.idleMs) && codexCfg.idleMs > 0 ? codexCfg.idleMs : 300000,
+    idleMs: Number.isSafeInteger(codexCfg.idleMs) && codexCfg.idleMs > 0 ? codexCfg.idleMs : 1000,
     busy: () => Boolean(activeByThread.size || pendingRpc.size || connectPromise),
-    logger, remoteIdle, latest, running: () => source,
-    async release() {
+    latest, running: () => source,
+    release() {
       unwatch?.();
-      unwatch = undefined;
+      unwatch = source = undefined;
       closeConnection();
-      await owned?.stop();
-      owned = source = undefined;
     },
   });
 
-  async function connectWs(signal) {
-    const url = new URL(codexCfg.wsUrl);
-    if (!managed) {
-      try { return await openSocket(url, signal); }
-      catch (err) {
-        if (url.hostname !== "127.0.0.1") throw err;
-      }
-    }
-    if (!owned || owned.child.exitCode !== null || owned.child.killed) {
-      source = latest();
-      fs.mkdirSync(codexCfg.home, {recursive:true, mode:0o700});
-      const runtime = stageRuntime(source, runtimeRoot);
-      owned = await startOwnedServer(url, runtime, codexCfg.home, signal, logger);
-      unwatch?.();
-      unwatch = watchUpdates(life.update);
-    }
-    await openSocket(url, signal);
-  }
-
   function connectStdio() {
-    const bin = source = latest();
+    source = latest();
     unwatch?.();
     unwatch = watchUpdates(life.update);
+    fs.mkdirSync(codexCfg.home, { recursive: true, mode: 0o700 });
     const args = buildArgs();
     const cacheKey = createHash("sha256").update(codexCfg.home).digest("hex").slice(0, 16);
     const cacheRoot = path.join(os.tmpdir(), `a2a-codex-cache-${cacheKey}`);
     const temp = cacheRoot;
     fs.mkdirSync(temp, { recursive: true, mode: 0o700 });
     const pytestCache = path.join(cacheRoot, "pytest").split(path.sep).join("/");
-    const runtime = stageRuntime(bin, runtimeRoot);
-    const child = spawn(runtime.exe, args, {
+    const runtime = stageRuntime(source, runtimeRoot);
+    const child = spawnProcess(runtime.exe, args, {
       stdio: ["pipe", "pipe", "pipe"],
       env: {
         ...isolatedWorkerEnv("codex"),
@@ -667,12 +585,10 @@ export function createCodexAppServerDriver({ config, logger = console }) {
   }
 
   function closeConnection() {
-    const client = socket;
     const child = proc;
-    socket = null;
     proc = null;
     // Engine shutdown owns task persistence. Unexpected exits use onDisconnect.
-    if (client || child) {
+    if (child) {
       connGen += 1;
       activeByThread.clear();
       threadWarnings.clear();
@@ -682,7 +598,6 @@ export function createCodexAppServerDriver({ config, logger = console }) {
       }
       pendingRpc.clear();
     }
-    client?.close();
     child?.kill();
   }
 
@@ -712,18 +627,10 @@ export function createCodexAppServerDriver({ config, logger = console }) {
 
   async function ensureConnected() {
     if (connectPromise) return connectPromise;
-    // Wait for a closing socket to retire its active turns before assigning a new generation.
-    if (socket?.readyState === WebSocket.CLOSING) {
-      await new Promise((resolve) => socket.addEventListener("close", resolve, { once: true }));
-      return ensureConnected();
-    }
-    if (socket?.readyState === WebSocket.OPEN || (proc && !proc.killed && proc.exitCode === null)) return;
-
-    connectAbort = new AbortController();
+    if (proc && !proc.killed && proc.exitCode === null) return;
     connectPromise = (async () => {
       connGen += 1;
-      if (transport === "ws") await connectWs(connectAbort.signal);
-      else connectStdio();
+      connectStdio();
       await rpcCall("initialize", {
         clientInfo: { name: "a2a-core", version: "0.1.0" },
         capabilities: { experimentalApi: true },
@@ -737,7 +644,6 @@ export function createCodexAppServerDriver({ config, logger = console }) {
       closeConnection();
       throw err;
     } finally {
-      connectAbort = null;
       connectPromise = null;
     }
   }
@@ -896,10 +802,6 @@ export function createCodexAppServerDriver({ config, logger = console }) {
 
     async ensureSession({ existingSessionId = "", cwd, options = {} }) {
       await ensureConnected();
-      // Connect before thread/start so Desktop can observe the initial notification.
-      if (managed && process.platform === "win32") {
-        await life.show(codexCfg.wsUrl, {codexHome:codexCfg.home, userDataDir:path.join(runtimeRoot, "viewer")});
-      }
       const approvalPolicy = options.approvalPolicy || codexCfg.approvalPolicy;
       const sandbox = options.sandbox || codexCfg.sandbox;
       const { model } = await dispatchDefaults(this, options, false);
@@ -908,7 +810,6 @@ export function createCodexAppServerDriver({ config, logger = console }) {
         approvalsReviewer: codexCfg.approvalsReviewer,
         developerInstructions: WORKER_DEVELOPER_INSTRUCTIONS,
       };
-      if (transport === "ws") params.config = workerOverrides();
       const method = existingSessionId ? "thread/resume" : "thread/start";
       if (existingSessionId) {
         params.threadId = existingSessionId;
@@ -971,9 +872,6 @@ export function createCodexAppServerDriver({ config, logger = console }) {
     async startTurn({ taskId, nativeSessionId, instruction, context = "", cwd, options = {}, emit }) {
       await ensureConnected();
       const { model, effort } = await dispatchDefaults(this, options, true);
-      if (managed && process.platform === "win32") {
-        await life.show(codexCfg.wsUrl, {codexHome:codexCfg.home, userDataDir:path.join(runtimeRoot, "viewer")});
-      }
       const fullPrompt = context ? `Context:\n${context}\n\nTask:\n${instruction}` : instruction;
       activeByThread.set(nativeSessionId, {
         taskId,
@@ -1067,11 +965,9 @@ export function createCodexAppServerDriver({ config, logger = console }) {
     },
 
     async releaseIdleSession({ nativeSessionId }) {
-      if (!codexCfg.unsubscribeOnIdle || !nativeSessionId || (!proc && socket?.readyState !== WebSocket.OPEN)) return;
-      if (transport === "ws") {
-        for (const [routePath, route] of coordinatorRoutes) {
-          if (route.threadId === nativeSessionId) coordinatorRoutes.delete(routePath);
-        }
+      if (!codexCfg.unsubscribeOnIdle || !nativeSessionId || !proc) return;
+      for (const [routePath, route] of coordinatorRoutes) {
+        if (route.threadId === nativeSessionId) coordinatorRoutes.delete(routePath);
       }
       await rpcCall("thread/unsubscribe", { threadId: nativeSessionId }).catch(() => {});
     },
@@ -1083,12 +979,8 @@ export function createCodexAppServerDriver({ config, logger = console }) {
     },
 
     async shutdown() {
-      connectAbort?.abort();
+      life.shutdown();
       await connectPromise?.catch(() => {});
-      await life.shutdown();
-      closeConnection();
-      unwatch?.();
-      await owned?.stop();
       await coordinator.close();
     },
   };
@@ -1096,7 +988,7 @@ export function createCodexAppServerDriver({ config, logger = console }) {
   for (const [name, operation] of Object.entries(driver)) {
     if (typeof operation !== "function" || name === "shutdown") continue;
     driver[name] = async function (...args) {
-      await life.enter(name === "checkDispatch" || name === "ensureSession");
+      life.enter(name === "checkDispatch" || name === "ensureSession");
       try { return await operation.apply(driver, args); }
       finally { life.leave(); }
     };
