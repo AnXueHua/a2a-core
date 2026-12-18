@@ -37,6 +37,8 @@ function makeTempSetup() {
     portFile: path.join(dir, "data", "port.txt"),
     tokenFile: path.join(dir, "data", "token.txt"),
     answererTimeoutMs: 5000,
+    auditEffectiveConfig: true,
+    codexWsUrl: "",
   });
   const ledger = openLedger(cfg.dbPath);
   const engine = createA2AEngine({ config: cfg, ledger });
@@ -855,30 +857,40 @@ function fixture(t, registerCleanup = true) {
   return { root, userHome, workspace };
 }
 
-test("Codex reselects Desktop builds, then Appx and PATH, while respecting stable overrides", (t) => {
+test("Codex selects the newest complete Desktop runtime across local builds and Appx", { skip: process.platform !== "win32" }, (t) => {
   const { userHome } = fixture(t);
   const original = process.env;
   process.env = { ...original, HOME: userHome, USERPROFILE: userHome, LOCALAPPDATA: userHome };
   t.after(() => { process.env = original; });
   delete process.env.A2A_CODEX_BIN;
   delete process.env.CODEX_CLI_PATH;
-  const command = process.platform === "win32" ? "codex.exe" : "codex";
-  const appx = () => path.join(userHome, "package");
-  const packaged = path.join(appx(), "app", "resources", "codex.exe");
-  const touch = (file) => {
-    fs.mkdirSync(path.dirname(file), { recursive: true });
-    fs.writeFileSync(file, "");
-    return file;
+  const appx = () => path.join(userHome, "OpenAI.Codex_26.1215.2850.0_test");
+  const writeRuntime = (dir, mtime) => {
+    fs.mkdirSync(dir, { recursive: true });
+    for (const file of ["codex.exe", "codex-code-mode-host.exe", "codex-command-runner.exe", "codex-windows-sandbox-setup.exe"]) {
+      const target = path.join(dir, file);
+      fs.writeFileSync(target, file);
+      fs.utimesSync(target, mtime, mtime);
+    }
+    return path.join(dir, "codex.exe");
   };
-  assert.equal(resolveCodexBinary("", appx), command);
-  touch(packaged);
+  const localBuild = (hash, mtime) => writeRuntime(path.join(userHome, "OpenAI", "Codex", "bin", hash), mtime);
+  assert.equal(resolveCodexBinary("", appx), "codex.exe");
+  const packaged = writeRuntime(path.join(appx(), "app", "resources"), 200);
   assert.equal(resolveCodexBinary("", appx), packaged);
-  const build = (hash) => touch(path.join(userHome, "OpenAI", "Codex", "bin", hash, command));
-  const older = build("79f2a96ec42073e9");
+  const older = localBuild("79f2a96ec42073e9", 100);
+  assert.equal(resolveCodexBinary(older, appx), packaged);
+  const newer = localBuild("0c5c13f43ecf19fd", 300);
+  assert.equal(resolveCodexBinary(packaged, appx), newer);
+  const incomplete = localBuild("7a2a96ec420730bc", 400);
+  fs.rmSync(path.join(path.dirname(incomplete), "codex-code-mode-host.exe"));
+  assert.equal(resolveCodexBinary(incomplete, appx), newer);
+  fs.truncateSync(path.join(path.dirname(newer), "codex-code-mode-host.exe"));
+  assert.equal(resolveCodexBinary("", appx), packaged);
+  fs.rmSync(path.join(path.dirname(packaged), "codex-command-runner.exe"));
   assert.equal(resolveCodexBinary("", appx), older);
-  fs.utimesSync(older, 1, 1);
-  const newer = build("0c5c13f43ecf19fd");
-  assert.equal(resolveCodexBinary(process.platform === "win32" ? older : "", appx), newer);
+  fs.rmSync(path.join(path.dirname(older), "codex-windows-sandbox-setup.exe"));
+  assert.throws(() => resolveCodexBinary("", appx), /no complete codex desktop runtime/i);
   assert.equal(resolveCodexBinary(process.execPath, appx), process.execPath);
 });
 
@@ -1061,20 +1073,15 @@ test("shared WebSocket setup previews both directions without starting a worker 
   const enable = preview("--shared-ws", "--ws-port", "23456");
   assert.equal(enable.wsUrl, "ws://127.0.0.1:23456");
   assert.deepEqual(enable.environment, {
-    scope: "user", name: "CODEX_APP_SERVER_WS_URL", value: enable.wsUrl, broadcast: "WM_SETTINGCHANGE",
+    scope: "viewer-process", name: "CODEX_APP_SERVER_WS_URL",
   });
-  assert.equal(enable.scheduledTask.action, "register-and-start");
-  assert.equal(enable.scheduledTask.trigger, "user-logon");
-  assert.deepEqual(enable.scheduledTask.command, [
-    "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-ExecutionPolicy", "Bypass",
-    "-File", path.join(context.userHome, ".a2a-core", "profiles", "antigravity-codex", "shared-ws-launcher.ps1"),
-  ]);
+  assert.equal(enable.startup, "on-demand");
+  assert.equal(enable.scheduledTask, undefined);
   assert.equal(preview("--shared-ws").wsUrl, "ws://127.0.0.1:<free-port>");
   const disable = preview("--no-shared-ws");
   assert.equal(disable.wsUrl, null);
-  assert.equal(disable.environment.value, null);
-  assert.equal(disable.scheduledTask.action, "stop-and-remove");
-  assert.equal(disable.scheduledTask.name, enable.scheduledTask.name);
+  assert.equal(disable.environment.value, undefined);
+  assert.equal(disable.scheduledTask, undefined);
   for (const args of [["--shared-ws", "--ws-port", "65536"], ["--no-shared-ws", "--ws-port", "23456"]]) {
     const result = runSetup(context, [...base, ...args]);
     assert.equal(result.status, 1);
@@ -1267,7 +1274,7 @@ test("shared WebSocket readiness still polls after the first 15 seconds", async 
   assert.equal(fetchProbe.mock.calls[1].arguments[0].pathname, "/readyz");
 });
 
-test("an absent loopback listener starts a detached app-server and waits for readiness", { timeout: 25_000 }, async (t) => {
+test("an absent loopback listener starts an owned app-server, waits for readiness, and releases it on idle and shutdown", { timeout: 25_000 }, async (t) => {
   const { root, workspace } = fixture(t, false);
   let stopUrl;
   t.after(async () => {
@@ -1285,7 +1292,7 @@ test("an absent loopback listener starts a detached app-server and waits for rea
   const baseUrl = `http://127.0.0.1:${port}`;
   stopUrl = baseUrl + stopPath;
 
-  // The configured binary is Node. Its detached "app-server" entry point lives entirely in the fixture.
+  // Node runs the fake app-server from the fixture, without starting a real Codex process.
   fs.writeFileSync(path.join(workspace, "app-server"), `
     import assert from "node:assert/strict";
     import { createHash } from "node:crypto";
@@ -1311,22 +1318,42 @@ test("an absent loopback listener starts a detached app-server and waits for rea
   const moduleUrl = new URL("../src/drivers/codex-app-server.mjs", import.meta.url).href;
   const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
     import assert from "node:assert/strict";
+    import { setTimeout as delay } from "node:timers/promises";
     import { createCodexAppServerDriver } from ${JSON.stringify(moduleUrl)};
     const driver = createCodexAppServerDriver({ config: { codex: {
-      bin: process.execPath, home: process.cwd(), wsUrl: ${JSON.stringify(wsUrl)}
+      bin: process.execPath, home: process.cwd(), wsUrl: ${JSON.stringify(wsUrl)}, wsTaskProfile: "test-profile", idleMs: 300
     } } });
     try {
       const health = await driver.health();
       assert.equal(health.ok, true, health.detail);
       assert.equal(health.transport, "ws");
+      const countUrl = ${JSON.stringify(baseUrl + "/probe-count")};
+      const response = await fetch(countUrl);
+      assert.ok(Number(await response.text()) >= 2, "the driver waited for a successful readiness check");
+      const deadline = Date.now() + 5000;
+      for (;;) {
+        try {
+          const response = await fetch(countUrl, { signal: AbortSignal.timeout(1000) });
+          await response.text();
+        } catch (err) {
+          if (err.cause?.code === "ECONNREFUSED") break;
+          // A pooled connection can reset while the child exits. Require a fresh refusal.
+          if (!["ECONNRESET", "UND_ERR_SOCKET"].includes(err.cause?.code)) throw err;
+        }
+        assert.ok(Date.now() < deadline, "idle driver released the listener");
+        await delay(50);
+      }
+      const restarted = await driver.health();
+      assert.equal(restarted.ok, true, restarted.detail);
     } finally {
       await driver.shutdown();
     }
   `], { cwd: workspace, encoding: "utf8", timeout: 19_000, windowsHide: true });
   assert.equal(child.error, undefined);
   assert.equal(child.status, 0, child.stderr);
-  const response = await fetch(baseUrl + "/probe-count");
-  assert.ok(Number(await response.text()) >= 2, "detached mock survives shutdown after readiness polling");
+  const rebound = mockWebSocketServer(() => {});
+  assert.equal(await rebound.listen(port), port);
+  await rebound.close();
 });
 
 test("built-in workers load independently and selection validates the configured default", async () => {

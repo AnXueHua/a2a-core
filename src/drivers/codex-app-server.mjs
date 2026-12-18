@@ -8,7 +8,9 @@ import { A2AError } from "../core/constants.mjs";
 import { resolveWorkerDefaults } from "../core/policy.mjs";
 import { normalizePathKey } from "../config.mjs";
 import { ASK_COORDINATOR_TOOL, coordinatorAskEvent, createCoordinatorMcp } from "./coordinator-mcp.mjs";
-import { recoverSharedWs } from "../codex-shared-ws.mjs";
+import { completeRuntime, stageRuntime, startOwnedServer, watchUpdates } from "../codex-runtime.mjs";
+import { lifecycle } from "../codex-lifecycle.mjs";
+import { isolatedWorkerEnv } from "./worker-env.mjs";
 
 const TURN_OUTPUT_SCHEMA = {
   type: "object",
@@ -68,7 +70,7 @@ function codexAppxLocation() {
 
 /** Prefer stable overrides. Desktop-managed builds are selected by mtime on each launch. */
 export function resolveCodexBinary(configuredPath = "", appxLocation = codexAppxLocation) {
-  const usable = (file) => file && !/[\\/]OpenAI[\\/]Codex[\\/]bin[\\/][\da-f]{8,}[\\/]codex\.exe$/i.test(file) &&
+  const usable = file => file && !/[\\/](?:OpenAI[\\/]Codex[\\/]bin[\\/][\da-f]{8,}|OpenAI\.Codex_[^\\/]+[\\/]app[\\/]resources)[\\/]codex\.exe$/i.test(file) &&
     fs.statSync(file, { throwIfNoEntry: false })?.isFile();
   for (const candidate of [configuredPath, process.env.A2A_CODEX_BIN, process.env.CODEX_CLI_PATH]) {
     if (usable(candidate)) return candidate;
@@ -88,21 +90,20 @@ export function resolveCodexBinary(configuredPath = "", appxLocation = codexAppx
   const localApp = process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
   const binRoot = path.join(localApp, "OpenAI", "Codex", "bin");
   const command = process.platform === "win32" ? "codex.exe" : "codex";
-  if (fs.existsSync(binRoot)) {
-    const candidates = [];
-    for (const ent of fs.readdirSync(binRoot, { withFileTypes: true })) {
-      if (!ent.isDirectory()) continue;
-      const exe = path.join(binRoot, ent.name, command);
-      const stat = fs.statSync(exe, { throwIfNoEntry: false });
-      if (stat?.isFile()) candidates.push({ exe, mtime: stat.mtimeMs });
-    }
-    candidates.sort((a, b) => b.mtime - a.mtime);
-    if (candidates.length > 0) return candidates[0].exe;
-  }
-
   const location = appxLocation();
-  const packaged = location && path.join(location, "app", "resources", "codex.exe");
-  return usable(packaged) ? packaged : command;
+  const candidates = [];
+  if (fs.existsSync(binRoot)) {
+    for (const ent of fs.readdirSync(binRoot, {withFileTypes:true})) {
+      if (ent.isDirectory()) candidates.push(path.join(binRoot, ent.name, command));
+    }
+  }
+  if (location) candidates.push(path.join(location, "app", "resources", "codex.exe"));
+  const installed = candidates.map(exe => ({exe, stat:fs.statSync(exe, {throwIfNoEntry:false})}))
+    .filter(item => item.stat?.isFile()).sort((a,b) => b.stat.mtimeMs - a.stat.mtimeMs);
+  const selected = installed.find(({exe}) => process.platform !== "win32" || completeRuntime(exe));
+  if (selected) return selected.exe;
+  if (installed.length) throw new Error("No complete Codex Desktop runtime; finish updating Desktop before retrying");
+  return command;
 }
 
 function toSandboxPolicy(sandbox, cwd) {
@@ -346,6 +347,7 @@ export function createCodexAppServerDriver({ config, logger = console }) {
         : "";
       const lastMessage = active.finalAgentMessage || itemMsg || active.lastAgentMessage || active.deltaBuffer || "";
       activeByThread.delete(threadId);
+      life.touch();
       if (transport === "ws") threadWarnings.delete(threadId);
       void active.emit({
         type: "turn.completed",
@@ -512,6 +514,7 @@ export function createCodexAppServerDriver({ config, logger = console }) {
     }
     for (const [threadId, active] of activeByThread) {
       activeByThread.delete(threadId);
+      life.touch();
       void active.emit({
         type: "turn.completed",
         status: "failed",
@@ -553,33 +556,77 @@ export function createCodexAppServerDriver({ config, logger = console }) {
     }
   }
 
+  const managed = Boolean(codexCfg.wsTaskProfile && transport === "ws");
+  const runtimeRoot = path.join(config.dataDir || os.tmpdir(), "codex-runtime");
+  let owned, source, unwatch;
+  const latest = () => resolveCodexBinary(codexCfg.bin);
+
+  // Other Desktop clients can start work independently of the engine.
+  async function remoteIdle() {
+    if (!owned || owned.child.exitCode !== null) return true;
+    let cursor;
+    const seen = new Set();
+    do {
+      if (seen.has(cursor)) return false;
+      seen.add(cursor);
+      const page = await rpcCall("thread/loaded/list", { cursor, limit: 100 }, 5000);
+      if (!Array.isArray(page.data)) return false;
+      for (const threadId of page.data) {
+        const {thread} = await rpcCall("thread/read", { threadId, includeTurns: false }, 5000);
+        if (!["idle", "notLoaded", "systemError"].includes(thread?.status?.type)) return false;
+      }
+      cursor = page.nextCursor;
+    } while (cursor);
+    return true;
+  }
+
+  const life = lifecycle({
+    idleMs: Number.isSafeInteger(codexCfg.idleMs) && codexCfg.idleMs > 0 ? codexCfg.idleMs : 300000,
+    busy: () => Boolean(activeByThread.size || pendingRpc.size || connectPromise),
+    logger, remoteIdle, latest, running: () => source,
+    async release() {
+      unwatch?.();
+      unwatch = undefined;
+      closeConnection();
+      await owned?.stop();
+      owned = source = undefined;
+    },
+  });
+
   async function connectWs(signal) {
     const url = new URL(codexCfg.wsUrl);
-    try {
-      await openSocket(url, signal);
-    } catch (err) {
-      signal.throwIfAborted();
-      const recovered = await recoverSharedWs({
-        url, binary: () => resolveCodexBinary(codexCfg.bin), codexHome: codexCfg.home,
-        taskProfile: codexCfg.wsTaskProfile, signal,
-      });
-      if (!recovered) throw err;
-      await openSocket(url, signal);
+    if (!managed) {
+      try { return await openSocket(url, signal); }
+      catch (err) {
+        if (url.hostname !== "127.0.0.1") throw err;
+      }
     }
+    if (!owned || owned.child.exitCode !== null || owned.child.killed) {
+      source = latest();
+      fs.mkdirSync(codexCfg.home, {recursive:true, mode:0o700});
+      const runtime = stageRuntime(source, runtimeRoot);
+      owned = await startOwnedServer(url, runtime, codexCfg.home, signal, logger);
+      unwatch?.();
+      unwatch = watchUpdates(life.update);
+    }
+    await openSocket(url, signal);
   }
 
   function connectStdio() {
-    const bin = resolveCodexBinary(codexCfg.bin);
+    const bin = source = latest();
+    unwatch?.();
+    unwatch = watchUpdates(life.update);
     const args = buildArgs();
     const cacheKey = createHash("sha256").update(codexCfg.home).digest("hex").slice(0, 16);
     const cacheRoot = path.join(os.tmpdir(), `a2a-codex-cache-${cacheKey}`);
     const temp = cacheRoot;
     fs.mkdirSync(temp, { recursive: true, mode: 0o700 });
     const pytestCache = path.join(cacheRoot, "pytest").split(path.sep).join("/");
-    const child = spawn(bin, args, {
+    const runtime = stageRuntime(bin, runtimeRoot);
+    const child = spawn(runtime.exe, args, {
       stdio: ["pipe", "pipe", "pipe"],
       env: {
-        ...process.env,
+        ...isolatedWorkerEnv("codex"),
         CODEX_HOME: codexCfg.home,
         A2A_WORKER_ROLE: "codex",
         TEMP: temp,
@@ -591,6 +638,9 @@ export function createCodexAppServerDriver({ config, logger = console }) {
         PYTEST_ADDOPTS: [process.env.PYTEST_ADDOPTS, `-o cache_dir="${pytestCache}"`].filter(Boolean).join(" "),
       },
       windowsHide: true,
+    });
+    child.once("close", () => {
+      try { runtime.dispose(); } catch (err) { logger.warn?.(err.message); }
     });
     proc = child;
 
@@ -737,7 +787,7 @@ export function createCodexAppServerDriver({ config, logger = console }) {
     };
   }
 
-  return {
+  const driver = {
     name: "codex",
     capabilities: {
       midTurnClarification: true,
@@ -759,7 +809,7 @@ export function createCodexAppServerDriver({ config, logger = console }) {
           transport,
           ok: Boolean(acct?.account),
           authOk: Boolean(acct?.account),
-          version: resolveCodexBinary(codexCfg.bin),
+          version: source || latest(),
           codexHome: codexCfg.home,
           accountType: acct?.account?.type || null,
           planType: acct?.account?.planType || null,
@@ -846,6 +896,10 @@ export function createCodexAppServerDriver({ config, logger = console }) {
 
     async ensureSession({ existingSessionId = "", cwd, options = {} }) {
       await ensureConnected();
+      // Connect before thread/start so Desktop can observe the initial notification.
+      if (managed && process.platform === "win32") {
+        await life.show(codexCfg.wsUrl, {codexHome:codexCfg.home, userDataDir:path.join(runtimeRoot, "viewer")});
+      }
       const approvalPolicy = options.approvalPolicy || codexCfg.approvalPolicy;
       const sandbox = options.sandbox || codexCfg.sandbox;
       const { model } = await dispatchDefaults(this, options, false);
@@ -917,6 +971,9 @@ export function createCodexAppServerDriver({ config, logger = console }) {
     async startTurn({ taskId, nativeSessionId, instruction, context = "", cwd, options = {}, emit }) {
       await ensureConnected();
       const { model, effort } = await dispatchDefaults(this, options, true);
+      if (managed && process.platform === "win32") {
+        await life.show(codexCfg.wsUrl, {codexHome:codexCfg.home, userDataDir:path.join(runtimeRoot, "viewer")});
+      }
       const fullPrompt = context ? `Context:\n${context}\n\nTask:\n${instruction}` : instruction;
       activeByThread.set(nativeSessionId, {
         taskId,
@@ -1027,9 +1084,22 @@ export function createCodexAppServerDriver({ config, logger = console }) {
 
     async shutdown() {
       connectAbort?.abort();
-      closeConnection();
-      await coordinator.close();
       await connectPromise?.catch(() => {});
+      await life.shutdown();
+      closeConnection();
+      unwatch?.();
+      await owned?.stop();
+      await coordinator.close();
     },
   };
+  // Keep the entire public operation leased across gaps between RPCs.
+  for (const [name, operation] of Object.entries(driver)) {
+    if (typeof operation !== "function" || name === "shutdown") continue;
+    driver[name] = async function (...args) {
+      await life.enter(name === "checkDispatch" || name === "ensureSession");
+      try { return await operation.apply(driver, args); }
+      finally { life.leave(); }
+    };
+  }
+  return driver;
 }

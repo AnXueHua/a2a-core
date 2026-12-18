@@ -57,7 +57,7 @@ export function loadConfig(overrides = {}) {
     fileCfg.auditEffectiveConfig ??
     fileCfg.codex?.auditEffectiveConfig ??
     true;
-  const codexWsUrl = String(overrides.codexWsUrl ?? process.env.A2A_CODEX_WS_URL ??
+  const codexWsUrl = String(overrides.codexWsUrl ??
     fileCfg.A2A_CODEX_WS_URL ?? fileCfg.codex?.wsUrl ?? "").trim();
 
   return {

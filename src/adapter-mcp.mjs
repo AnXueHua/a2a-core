@@ -64,11 +64,15 @@ async function ensureDaemonRunning() {
     const again = await readHealthyEndpoint();
     if (again) return again;
 
+    const env = { ...process.env };
+    for (const key of Object.keys(env)) {
+      if (/^(?:CODEX_APP_SERVER_WS_URL|CODEX_APP_SERVER_FORCE_CLI|A2A_CODEX_WS_URL)$/i.test(key)) delete env[key];
+    }
     const child = spawn(process.execPath, [DAEMON_PATH], {
       detached: true,
       stdio: "ignore",
       windowsHide: true,
-      env: process.env,
+      env,
     });
     child.on("error", () => {});
     child.unref();

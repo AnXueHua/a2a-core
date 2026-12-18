@@ -5,6 +5,7 @@ import path from "node:path";
 import { A2AError } from "../core/constants.mjs";
 import { coordinatorAskEvent, createCoordinatorMcp } from "./coordinator-mcp.mjs";
 import { createStdioRpc } from "./stdio-rpc.mjs";
+import { isolatedWorkerEnv } from "./worker-env.mjs";
 import { parseStructuredTurn, structuredTurnPrompt } from "./structured-turn.mjs";
 
 /** Check the managed installation on each connection so reconnects can use PATH after a relocation. */
@@ -75,22 +76,24 @@ export function createAntigravityDriver({ config, logger = console, spawnProcess
     void Promise.resolve(entry.emit(event)).catch((error) => logger.warn?.(error.message));
   }
 
-  const coordinator = createCoordinatorMcp({
-    onAsk({ route, id, args, reply, onClose }) {
-      const entry = route.connection?.turn;
-      if (!entry || entry.interrupted) return false;
-      onClose((replied) => {
-        if (!replied) emit(entry, { type: "turn.request_resolved", nativeRequestId: id });
-      });
-      emit(entry, coordinatorAskEvent({
-        nativeSessionId: route.connection.sessionId,
-        turnId: entry.turnId,
-        nativeRequestId: id,
-        requestRef: { entry, reply },
-      }, args));
-      return true;
-    },
-  });
+  function createSessionCoordinator(connection) {
+    return createCoordinatorMcp({
+      onAsk({ id, args, reply, onClose }) {
+        const entry = connection.turn;
+        if (!entry || entry.interrupted) return false;
+        onClose((replied) => {
+          if (!replied) emit(entry, { type: "turn.request_resolved", nativeRequestId: id });
+        });
+        emit(entry, coordinatorAskEvent({
+          nativeSessionId: connection.sessionId,
+          turnId: entry.turnId,
+          nativeRequestId: id,
+          requestRef: { entry, reply },
+        }, args));
+        return true;
+      },
+    });
+  }
 
   function onMessage(connection, { id, method, params = {} }) {
     const entry = connection.turn;
@@ -150,18 +153,25 @@ export function createAntigravityDriver({ config, logger = console, spawnProcess
     });
   }
 
+  /** Close the session callback and child together, including concurrent shutdown. */
   async function closeConnection(connection) {
-    if (connection.endpoint) coordinator.routes.delete(connection.endpoint.routePath);
-    if (sessions.get(connection.cwd) === connection) sessions.delete(connection.cwd);
-    await connection.rpc.close();
-    connections.delete(connection);
+    connection.closing ??= (async () => {
+      if (sessions.get(connection.cwd) === connection) sessions.delete(connection.cwd);
+      try {
+        await connection.coordinator?.close();
+      } finally {
+        await connection.rpc.close();
+        connections.delete(connection);
+      }
+    })();
+    await connection.closing;
   }
 
   async function connect(cwd, existingSessionId, { probe = false } = {}) {
     if (closed) throw new A2AError("driver_shutdown", "Antigravity driver is closed");
     const connection = { cwd, state: {} };
     const child = spawnProcess(resolveBinary(config), ["acp", "--stdio", "--sandbox"], {
-      cwd, env: { ...process.env, A2A_WORKER_ROLE: "antigravity" },
+      cwd, env: isolatedWorkerEnv("antigravity"),
       stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
     });
     connection.rpc = createStdioRpc(child, (message) => onMessage(connection, message), logger);
@@ -173,14 +183,15 @@ export function createAntigravityDriver({ config, logger = console, spawnProcess
         clientInfo: { name: "a2a-core", version: "1" },
         clientCapabilities: {},
       });
+      if (closed) throw new A2AError("driver_shutdown", "Antigravity driver is closed");
       if (!probe && connection.identity.agentCapabilities?.mcpCapabilities?.http === false) {
         throw new A2AError("agy_http_mcp_unsupported", "Antigravity ACP does not advertise HTTP MCP support");
       }
       const mcpServers = [];
       if (!probe) {
         const token = randomUUID();
-        const endpoint = connection.endpoint = await coordinator.open({ token });
-        endpoint.route.connection = connection;
+        connection.coordinator = createSessionCoordinator(connection);
+        const endpoint = await connection.coordinator.open({ token });
         mcpServers.push({ type: "http", name: "a2a_coordinator", url: endpoint.url, headers: [{ name: "Authorization", value: "Bearer " + token }] });
       }
       const params = {
@@ -315,6 +326,7 @@ export function createAntigravityDriver({ config, logger = console, spawnProcess
       try { await relay({ type: "turn.started", turnId }); } catch (error) {
         connection.turn = null;
         active.delete(taskId);
+        await closeConnection(connection);
         throw error;
       }
       const completion = (async () => {
@@ -378,7 +390,6 @@ export function createAntigravityDriver({ config, logger = console, spawnProcess
     async shutdown() {
       closed = true;
       await Promise.allSettled([...active.values()].map(interrupt));
-      await coordinator.close();
       await Promise.allSettled([...connections].map(closeConnection));
       await Promise.allSettled(completions);
     },

@@ -4,6 +4,7 @@ import { execFile, spawn } from "node:child_process";
 import { once } from "node:events";
 import { promisify } from "node:util";
 import { A2AError } from "../core/constants.mjs";
+import { isolatedWorkerEnv } from "./worker-env.mjs";
 
 const runFile = promisify(execFile);
 
@@ -53,12 +54,12 @@ function stopTree(child) {
   }
 }
 
-export function createHeadlessWorker({ name, bin, authArgs, newSessionId, makeInvocation, parseOutcome, logger = console }) {
+export function createHeadlessWorker({ name, resolveBinary, authArgs, newSessionId, makeInvocation, parseOutcome, logger = console }) {
   const activeTurns = new Map();
 
   async function checkDispatch() {
     try {
-      const { stdout } = await runFile(bin, authArgs, { timeout: 15_000, maxBuffer: 256_000, windowsHide: true });
+      const { stdout } = await runFile(resolveBinary(), authArgs, { timeout: 15_000, maxBuffer: 256_000, windowsHide: true, env: isolatedWorkerEnv(name) });
       if (!stdout.trim() || /authentication required|not logged in|not signed in/i.test(stdout)) {
         throw new Error("authentication check did not confirm a login");
       }
@@ -104,9 +105,9 @@ export function createHeadlessWorker({ name, bin, authArgs, newSessionId, makeIn
       const turnId = crypto.randomUUID();
       const prompt = [workerInstructions, context, instruction].filter(Boolean).join("\n\n");
       const { args, stdin } = makeInvocation({ sessionId: nativeSessionId, prompt, options });
-      const child = spawn(bin, args, {
+      const child = spawn(resolveBinary(), args, {
         cwd,
-        env: { ...process.env, A2A_WORKER_ROLE: name },
+        env: isolatedWorkerEnv(name),
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
         detached: process.platform !== "win32",
@@ -150,7 +151,13 @@ export function createHeadlessWorker({ name, bin, authArgs, newSessionId, makeIn
         });
       });
       await once(child, "spawn");
-      await emit({ type: "turn.started", turnId });
+      try {
+        await emit({ type: "turn.started", turnId });
+      } catch (error) {
+        turn.interrupted = true;
+        await stopTree(child);
+        throw error;
+      }
       child.stdin.end(stdin);
       return { nativeTurnId: turnId };
     },

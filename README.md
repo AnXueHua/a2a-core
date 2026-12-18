@@ -34,11 +34,13 @@ npm run setup -- --a antigravity --b codex --workspace D:\Code\my-project --shar
 npm run setup -- --a antigravity --b codex --workspace D:\Code\my-project --no-shared-ws --apply
 ```
 
-`--shared-ws` 预览用户环境变量和登录计划任务。首次应用时选一个空闲回环端口，也可通过 `--ws-port PORT` 指定。安装器写入该 profile 的 `codex.wsUrl`，通过当前用户的登录计划任务隐藏运行共享 app-server，并在服务就绪后设置 `CODEX_APP_SERVER_WS_URL`。每个 Windows 用户有一个 Desktop 共享端点。更换 profile 或端口前，先用原 profile 执行 `--no-shared-ws --apply`。停用会移除计划任务、停止可确认由它启动的进程，并清理该 profile 的共享端点和对应的用户环境变量。共享选项在预览模式和非 Windows 平台仅显示计划。
+Windows 下，任意 A 端选用 Codex 作为 B 端时，可通过 `--shared-ws` 启用原生实时窗口。安装器仅保存 profile 回环地址，首次自动选空闲端口，也可用 `--ws-port PORT` 指定。应用配置时会检查旧任务归属，遇到正在运行的旧任务或端口冲突会停止迁移。只清理本 profile 的旧登录任务和匹配的用户级 WebSocket 变量。用 `--no-shared-ws --apply` 恢复 stdio。配置变更需重启对应 A2A daemon。
 
-启用或停用后，完全退出并重新启动 Codex Desktop，同时重启该 profile 的 A2A daemon 并重新加载 A 端 MCP。用 `a2a_card` 查看 `drivers.codex.transport`。共享模式断连时，当前 A2A 回合会失败，下一次调用会重新连接，必要时通过计划任务启动服务。关闭 A2A 连接后共享服务继续运行。
+首次健康检查或派发会按需启动后台，建立任务会话前自动打开专用 Desktop。只有这个窗口的启动环境包含 `CODEX_APP_SERVER_WS_URL`。日常 Desktop 不受影响。专用窗口使用独立的 Electron 数据目录，仍共享本 profile 的 CODEX_HOME。请勿在专用窗口保留未提交草稿。
 
-也可手动配置 `codex.wsUrl` 或环境变量 `A2A_CODEX_WS_URL`。该环境变量优先于 profile 配置，空值使用 stdio。安装器创建的服务只绑定本机回环地址。
+启动时按修改时间选择本机完整的 Desktop 运行时，将四个组件复制到独立目录。默认空闲 5 分钟后释放，可用 `codex.idleMs` 调整。发现运行目录变更或新更新日志时提前释放，活跃回合、等待审批和正在处理的调用会延后释放。先请求关闭专用窗口，6 秒后仍驻留时再次核对活动，再只结束本次创建的专用进程。后台退出后清理运行副本。此机制不替代 Microsoft Store 安装更新。手动指定的独立 CLI 路径由用户维护。
+
+也可手动配置 `codex.wsUrl` 连接外部服务，已有外部服务的进程生命周期由其所有者管理。环境变量 `A2A_CODEX_WS_URL` 不再覆盖配置。
 
 `a2a_session(inspect)` 的 `workspace_sessions` 按最近更新时间列出当前工作目录中该驱动的会话，附带 `active_task_state` 及最近任务的 `last_task_state`、`last_task_instruction`、`last_task_summary` 摘要，便于结合语义判断是否复用已有 `session_key`。
 

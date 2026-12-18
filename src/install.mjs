@@ -98,15 +98,16 @@ async function main() {
       await driver.shutdown?.();
     }
   };
-  if (sharedWs === undefined && (values.check || apply)) await checkWorker();
+  if (sharedWs === undefined && (values.check || apply)) {
+    await checkWorker(selected.codex?.wsTaskProfile ? { wsUrl: "", wsTaskProfile: undefined } : {});
+  }
   let sharedWsPlan;
   if (sharedWs !== undefined) {
-    sharedWsPlan = planSharedWs({ enable: sharedWs, rawPort: values["ws-port"], codex: selected.codex, profileDir });
+    sharedWsPlan = planSharedWs({ enable: sharedWs, rawPort: values["ws-port"], codex: selected.codex });
     if (apply) {
-      const codexHome = loadConfig({ codexHome: selected.codexHome }).codex.home;
+      if (sharedWs) await checkWorker({ wsUrl: "", wsTaskProfile: undefined });
       sharedWsPlan = await applySharedWs(sharedWsPlan, {
-        profile, profileDir, codex: selected.codex, codexHome,
-        checkWorker: (wsUrl) => checkWorker({ wsUrl, wsTaskProfile: profile }),
+        profile, codex: selected.codex,
       });
       selected.codex = { ...selected.codex };
       delete selected.A2A_CODEX_WS_URL;

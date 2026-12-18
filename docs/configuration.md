@@ -49,9 +49,10 @@
 
 | Key | Default | Description |
 |---|---|---|
-| `bin` | `""` | Optional stable executable path. Windows discovery checks CLI overrides, the newest Desktop binary under `%LOCALAPPDATA%\OpenAI\Codex\bin`, the OpenAI.Codex Appx package, then PATH. |
-| `wsUrl` | `""` | Shared WebSocket `codex app-server` endpoint (`A2A_CODEX_WS_URL`, e.g. `ws://127.0.0.1:<PORT>` for Codex Desktop live sync); empty uses `--stdio`. |
-| `wsTaskProfile` | — | Profile owning the Windows Scheduled Task (`A2A-Codex-Shared-AppServer-<SID>`) provisioned by `--shared-ws` (`--no-shared-ws` removes it). |
+| `bin` | `""` | Stable CLI override. Desktop-managed paths are rediscovered by modification time across complete local and Appx builds. |
+| `wsUrl` | `""` | Profile endpoint. Empty selects stdio. Global WebSocket environment overrides are ignored. |
+| `wsTaskProfile` | — | Ownership marker for the on-demand Windows server and dedicated Desktop viewer. No logon task is installed. |
+| `idleMs` | 300000 | Inactivity before retiring an owned Codex worker. Active turns defer retirement. |
 | `sandbox` | `"workspace-write"` | Default sandbox (`"workspace-write"` or `"read-only"`). |
 | `approvalPolicy` | `"on-request"` | `"on-request"`, `"untrusted"`, or `"never"`. |
 | `approvalsReviewer` | `"user"` | Routes escalated approvals back through `a2a-core`. |

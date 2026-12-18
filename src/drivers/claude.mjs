@@ -4,7 +4,7 @@ import { createHeadlessWorker, outcomeSchema, structuredResult } from "./claude-
 export function createClaudeDriver({ config, logger }) {
   return createHeadlessWorker({
     name: "claude",
-    bin: config.claude?.bin || process.env.A2A_CLAUDE_BIN || "claude",
+    resolveBinary: () => config.claude?.bin || process.env.A2A_CLAUDE_BIN || "claude",
     authArgs: ["auth", "status"],
     newSessionId: () => "a2a-claude-new:" + crypto.randomUUID(),
     logger,

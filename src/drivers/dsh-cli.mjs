@@ -5,33 +5,48 @@ import { mkdir, mkdtemp, rmdir, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { A2AError } from "../core/constants.mjs";
 import { createStdioRpc } from "./stdio-rpc.mjs";
+import { isolatedWorkerEnv } from "./worker-env.mjs";
 import { parseStructuredTurn, structuredTurnPrompt } from "./structured-turn.mjs";
 
 const worker = new URL("../dsh/a2a-dsh-worker.mjs", import.meta.url).href;
 
+/** Discover the current CLI shim and its matching Electron runtime on each launch. */
 function invocation(config) {
   const requested = config.dsh?.bin || process.env.A2A_DSH_BIN || "dsh";
   if (process.platform !== "win32") return [requested, []];
   const names = path.extname(requested) ? [requested] : [requested + ".exe", requested + ".cmd"];
-  const folders = [process.cwd(), ...(process.env.PATH ?? "").split(path.delimiter)];
-  const candidates = names.flatMap((name) => path.isAbsolute(name) ? [name] : folders.map((dir) => path.resolve(dir, name)));
+  const searchPaths = (process.env.PATH ?? "").split(path.delimiter).filter(Boolean);
+  const candidates = names.flatMap((name) => /[\/\\]/.test(name)
+    ? [path.resolve(name)]
+    : searchPaths.map((dir) => path.resolve(dir, name)));
   if (requested === "dsh") candidates.push("D:\\deepseek-harness\\resources\\runtime\\cli\\bin\\dsh.cmd");
-  const bin = candidates.find(existsSync) ?? requested;
-  if (!/\.(?:cmd|bat)$|(?:^|[\\/])DeepSeek Harness\.exe$/i.test(bin)) return [bin, []];
-  // Run the packaged DSH launcher directly so arbitrary paths are never evaluated by cmd.exe.
-  const root = /\.cmd$/i.test(bin) ? path.resolve(path.dirname(bin), "../../../..") : path.dirname(bin);
-  const runtime = path.join(root, "DeepSeek Harness.exe");
-  const script = path.join(root, "resources", "app.asar", "dsh", "node_modules", "@deepseek-ai", "dsh-desktop-host", "lib", "cli.js");
-  if (!existsSync(runtime) || !existsSync(path.join(root, "resources", "app.asar"))) {
+
+  let brokenPackage = false;
+  for (const bin of candidates) {
+    if (!existsSync(bin)) continue;
+    const isShim = /\.(?:cmd|bat)$/i.test(bin);
+    if (!isShim && !/(?:^|[\/\\])DeepSeek Harness\.exe$/i.test(bin)) return [bin, []];
+    // The packaged shim and Electron runtime must come from the same installed tree.
+    const root = isShim ? path.resolve(path.dirname(bin), "../../../..") : path.dirname(bin);
+    const runtime = path.join(root, "DeepSeek Harness.exe");
+    const asar = path.join(root, "resources", "app.asar");
+    if (existsSync(runtime) && existsSync(asar)) {
+      const script = path.join(asar, "dsh", "node_modules", "@deepseek-ai", "dsh-desktop-host", "lib", "cli.js");
+      return [runtime, ["--expose-internals", script]];
+    }
+    brokenPackage = true;
+  }
+  if (brokenPackage) {
     throw new A2AError("dsh_runtime_not_found", "Point dsh.bin to the packaged dsh.cmd or DeepSeek Harness.exe");
   }
-  return [runtime, ["--expose-internals", script]];
+  return [requested, []];
 }
 
 export function createDshCliDriver({ config, logger = console, spawnProcess = spawn }) {
   const sessions = new Map();
   const connections = new Set();
   const active = new Map();
+  const completions = new Set();
   let closed = false;
 
   async function onMessage(connection, { id, method, params = {} }) {
@@ -90,15 +105,14 @@ export function createDshCliDriver({ config, logger = console, spawnProcess = sp
         { id: "headless-runner", disabled: true },
         { insert: [{ id: "a2a-dsh-worker", name: worker }] },
       ]));
+      if (closed) throw new A2AError("driver_shutdown", "DSH CLI driver is closed");
       const child = spawnProcess(bin, [...launch, "--profile", config.dsh?.profile || "headless", "--patch", overlay], {
         cwd, stdio: ["pipe", "pipe", "pipe"], windowsHide: true,
-        env: {
-          ...process.env,
+        env: isolatedWorkerEnv("dsh", {
           ...(launch.length ? { ELECTRON_RUN_AS_NODE: "1" } : {}),
           DSH_HOME: config.dsh?.home || process.env.DSH_HOME || path.join(dataDir, "dsh"),
           DSH_TELEMETRY_DISABLED: "1",
-          A2A_WORKER_ROLE: "dsh",
-        },
+        }),
       });
       connection.rpc = createStdioRpc(child, (message) => onMessage(connection, message), logger);
       connections.add(connection);
@@ -112,10 +126,16 @@ export function createDshCliDriver({ config, logger = console, spawnProcess = sp
   }
 
   async function closeConnection(connection) {
-    if (sessions.get(connection.cwd) === connection) sessions.delete(connection.cwd);
-    await connection.rpc?.close();
-    await connection.cleanup();
-    connections.delete(connection);
+    connection.closing ??= (async () => {
+      if (sessions.get(connection.cwd) === connection) sessions.delete(connection.cwd);
+      try {
+        await connection.rpc?.close();
+      } finally {
+        await connection.cleanup();
+        connections.delete(connection);
+      }
+    })();
+    await connection.closing;
   }
 
   async function inspect(cwd) {
@@ -194,7 +214,7 @@ export function createDshCliDriver({ config, logger = console, spawnProcess = sp
         await closeConnection(connection);
         throw error;
       }
-      void (async () => {
+      const completion = (async () => {
         let event;
         try {
           if (entry.interrupted) event = { status: "interrupted" };
@@ -215,6 +235,8 @@ export function createDshCliDriver({ config, logger = console, spawnProcess = sp
         await closeConnection(connection);
         await emit({ type: "turn.completed", turnId, durationMs: Date.now() - started, ...event });
       })().catch((error) => logger.warn?.(error.message));
+      completions.add(completion);
+      void completion.finally(() => completions.delete(completion));
       return { nativeTurnId: turnId };
     },
 
@@ -269,6 +291,7 @@ export function createDshCliDriver({ config, logger = console, spawnProcess = sp
     async shutdown() {
       closed = true;
       await Promise.allSettled([...connections].map(closeConnection));
+      await Promise.allSettled(completions);
     },
   };
 }
